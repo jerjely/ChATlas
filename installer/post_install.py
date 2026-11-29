@@ -57,6 +57,12 @@ def windows(remove=False):
         f"$s.TargetPath = '{pyw}'; $s.Arguments = '-m chatlas'; $s.IconLocation = '{ico}'; "
         f"$s.WorkingDirectory = '{data}'; $s.Description = 'ChATlas - retina connectome explorer'; $s.Save() }}")
     log("shortcuts created (desktop and Start menu)")
+    # the old script installer also left %USERPROFILE%\ChATlas\ChATlas.bat pointing at its conda env: point it here
+    bat = os.path.join(data, "ChATlas.bat")
+    if os.path.exists(bat):
+        with open(bat, "w") as f:
+            f.write(f'@echo off\r\nstart "" "{pyw}" -m chatlas\r\n')
+        log(f"updated {bat}")
 
 
 # ------------------------------------------------------------------ macOS
@@ -118,6 +124,12 @@ def mac(remove=False):
         os.chown(data, uid, gid)
     subprocess.call(["touch", app])
     log(f"created {app}")
+    # an older ChATlas.app elsewhere (e.g. ~/Applications from the script installer) has the same name and
+    # bundle id, so macOS may keep opening it; it is only a launcher, so remove it (its conda env is left alone)
+    for other in targets:
+        if other != app and os.path.isdir(other):
+            shutil.rmtree(other, ignore_errors=True)
+            log(f"removed older launcher {other}")
 
 
 # ------------------------------------------------------------------ Linux (desktop entry)

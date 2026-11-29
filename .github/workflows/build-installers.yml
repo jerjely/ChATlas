@@ -1,6 +1,6 @@
 # Builds self-contained ChATlas installers on GitHub's machines and attaches them to a release.
 #   Windows .exe (x86_64), macOS .pkg (Apple silicon) and macOS .pkg (Intel).
-# Trigger: push a version tag, e.g.  git tag v1.6.2 && git push origin v1.6.2
+# Trigger: push a version tag, e.g.  git tag v1.6.3 && git push origin v1.6.3
 # (the tag must match __version__ in chatlas/__init__.py). Can also be run by hand from the Actions tab
 # (then the installers are only kept as workflow artifacts, no release is made).
 name: Build installers
@@ -23,6 +23,14 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+      - name: Check that the tag matches the app version (before anything is published)
+        run: |
+          V="${GITHUB_REF#refs/tags/v}"
+          APP=$(python3 -c "import re; print(re.search(r'__version__ = \"(.+?)\"', open('chatlas/__init__.py').read()).group(1))")
+          if [[ "$V" != "$APP" ]]; then
+            echo "::error::tag v$V does not match chatlas/__init__.py ($APP). Set __version__ = \"$V\" (and in pyproject.toml), commit, and tag again. No release was created."
+            exit 1
+          fi
       - name: Create release
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
@@ -104,8 +112,13 @@ jobs:
         run: |
           PKG=$(ls dist/*.pkg)
           sudo installer -pkg "$PKG" -target /
-          ls -la /Applications/ChATlas.app/Contents || true
-          PY=$(ls -d /Library/chatlas-app/bin/python ~/Library/chatlas-app/bin/python 2>/dev/null | head -1)
+          LAUNCHER=$(ls /Applications/ChATlas.app/Contents/MacOS/ChATlas ~/Applications/ChATlas.app/Contents/MacOS/ChATlas 2>/dev/null | head -1)
+          echo "launcher: $LAUNCHER"; cat "$LAUNCHER" || true
+          # the launcher's last line is: exec "<prefix>/bin/python" -m chatlas  (prefix depends on who ran the installer)
+          PY=$(sed -n 's/^exec "\(.*\)" -m chatlas$/\1/p' "$LAUNCHER" 2>/dev/null)
+          if [[ -z "$PY" || ! -x "$PY" ]]; then
+            PY=$(ls -d /Library/chatlas-app/bin/python ~/Library/chatlas-app/bin/python /var/root/Library/chatlas-app/bin/python 2>/dev/null | head -1)
+          fi
           echo "installed python: $PY"
           "$PY" -c "import chatlas, caveclient, cloudvolume, pyvistaqt; print('installed ok', chatlas.__version__)"
 
