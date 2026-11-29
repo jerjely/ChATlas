@@ -125,7 +125,8 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
 
     pf = bc_partners.merge(measure(bc_partners), on="root_id", how="inner") if len(bc_partners) else pd.DataFrame()
     rf = refs.merge(measure(refs), on="root_id", how="inner") if len(refs) else pd.DataFrame()
-    R.target_features = features(frame.to_uvw(meshes.sample(target, s.samples_per_um2_cell)), frame, s) if target in avail else None
+    R.target_uvw = frame.to_uvw(meshes.sample(target, s.samples_per_um2_cell)) if target in avail else np.empty((0, 3))
+    R.target_features = features(R.target_uvw, frame, s) if target in avail else None
 
     # 5. classifier on labelled bipolars
     _, _, PROFILE_COLS = profile_bins(s)

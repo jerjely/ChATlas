@@ -62,8 +62,22 @@ class PartnersTab(QtWidgets.QWidget):
         self.btn_meshes = QtWidgets.QPushButton("Load partner meshes (checked types)")
         self.btn_meshes.setEnabled(False)
         self.btn_ngl = QtWidgets.QPushButton("Open checked types in Neuroglancer")
+        self.btn_spatial = QtWidgets.QPushButton("Spatial pattern in x–y (checked types)…")
+        self.btn_spatial.setToolTip("Do the partners of each type cluster in the retinal plane, or form an even mosaic?\n"
+                                    "Tests the contacts on the target and the partner somata against random partners.")
+        self.cb_mix_a, self.cb_mix_b = QtWidgets.QComboBox(), QtWidgets.QComboBox()
+        self.btn_mix = QtWidgets.QPushButton("Two types: mixed or segregated?…")
+        self.btn_mix.setToolTip("Are the contacts of type A and type B intermixed (alternating, both at every input site)\n"
+                                "or segregated into patches? Positions stay fixed, A/B labels are shuffled 999 times.")
         self.btn_ngl.setEnabled(False)
-        for w in (self.types, hrow(b_all, b_none, None), self.chk_target, self.chk_surf, self.chk_points, self.chk_hover, self.btn_meshes, self.btn_ngl):
+        self.btn_spatial.setEnabled(False)
+        self.btn_mix.setEnabled(False)
+        self.btn_schema = QtWidgets.QPushButton("Network schematic, side view (checked types)…")
+        self.btn_schema.setToolTip("Cartoon of the target cell and one cell per partner type at its measured ChAT depth.\n"
+                                   "Save it as SVG or PDF from the window's save button to edit it further.")
+        self.btn_schema.setEnabled(False)
+        for w in (self.types, hrow(b_all, b_none, None), self.chk_target, self.chk_surf, self.chk_points, self.chk_hover, self.btn_meshes, self.btn_ngl, self.btn_spatial,
+                  hrow("A", self.cb_mix_a, "B", self.cb_mix_b), self.btn_mix, self.btn_schema):
             l2.addWidget(w)
         L.addWidget(g2)
 
@@ -114,6 +128,9 @@ class PartnersTab(QtWidgets.QWidget):
         self.chk_points.toggled.connect(lambda v: self._apply_visibility())
         self.btn_meshes.clicked.connect(self.load_partner_meshes)
         self.btn_ngl.clicked.connect(self.open_ngl)
+        self.btn_spatial.clicked.connect(self.show_spatial)
+        self.btn_mix.clicked.connect(self.show_mixing)
+        self.btn_schema.clicked.connect(self.show_schematic)
         self.chk_hover.toggled.connect(lambda v: setattr(self.viewer, "hover_enabled", v))
         self.btn_pick.clicked.connect(self.start_pick)
         self.viewer.picked.connect(self.on_picked)
@@ -190,8 +207,16 @@ class PartnersTab(QtWidgets.QWidget):
         cols = ["root_id", "best_type", "class", "source", "n_annotations", "label", "auto_type", "predicted", "p", "median", "term_diam_um", "qc"]
         self.model.set(P[[c for c in cols if c in P]])
         self.draw_scene()
-        for b in (self.btn_meshes, self.btn_ngl, self.btn_pick, self.btn_set, self.btn_depth, self.btn_export):
+        mix_types = [t for t in self.type_order if t not in ("unknown", "no partner")]
+        for cb in (self.cb_mix_a, self.cb_mix_b):
+            cb.clear(); cb.addItems(mix_types)
+        da = "t3a" if "t3a" in mix_types else (mix_types[0] if mix_types else "")
+        db = "t3b" if "t3b" in mix_types else next((t for t in mix_types if t != da), "")
+        self.cb_mix_a.setCurrentText(da); self.cb_mix_b.setCurrentText(db)
+        self.mixing = None
+        for b in (self.btn_meshes, self.btn_ngl, self.btn_spatial, self.btn_mix, self.btn_schema, self.btn_pick, self.btn_set, self.btn_depth, self.btn_export):
             b.setEnabled(True)
+        self.spatial = None
         acc = "" if np.isnan(R.cv_accuracy) else f", classifier CV accuracy {R.cv_accuracy:.0%}"
         self.log(f"partners: {len(P)}, types: {len(self.type_order)}{acc}")
 
@@ -418,6 +443,111 @@ class PartnersTab(QtWidgets.QWidget):
             rows.append(f"{t:30s} n={len(d_in):4d}  median {d_in.median():7.1f} µm  KS p={p:.3g}  (Bonferroni {min(1, p * len(order)):.3g})")
         self.log("distance per type (KS test vs all other annotations):\n" + "\n".join(rows))
 
+    def _soma_origin_uv(self):
+        """Origin for centre/periphery and direction: the picked origin, else the target's soma from the tables."""
+        R, s = self.R, self.ctx.settings
+        vox_nm = np.asarray(s.voxel_nm, float)
+        if getattr(self, "origin_vox", None) is not None:
+            return R.frame.to_uvw((self.origin_vox * vox_nm / 1000)[None, :])[0], "picked origin"
+        row = R.labels[R.labels.root_id == R.target].dropna(subset=["x", "y", "z"])
+        if len(row):
+            xyz = row[["x", "y", "z"]].to_numpy(float)[0]
+            return R.frame.to_uvw((xyz * vox_nm / 1000)[None, :])[0], "target soma from the cell-type table"
+        return None, ""
+
+    def show_spatial(self):
+        from ..core import spatial
+        from .plots import orientation_figure, radial_figure, spatial_l_figure, spatial_maps_figure
+        R, s = self.R, self.ctx.settings
+        types = [t for t in self._checked_types() if t not in ("unknown", "no partner")]
+        if not types:
+            QtWidgets.QMessageBox.information(self, "Spatial pattern", "Tick at least one partner type.")
+            return
+        tuv = getattr(R, "target_uvw", None)
+        if tuv is None or not len(tuv):
+            tuv = R.frame.to_uvw(self.ctx.meshes.sample(R.target, s.samples_per_um2_cell)) if self.ctx.meshes.has(R.target) else np.empty((0, 3))
+            R.target_uvw = tuv
+        origin, origin_src = self._soma_origin_uv()
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            summary, details, contacts = spatial.analyse(R, tuv[:, :2], s.voxel_nm, types=types)
+            radial = None
+            if origin is not None and len(summary):
+                radial = spatial.radial_orientation(contacts, origin[:2], tuv[:, :2], types)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        if not len(summary):
+            QtWidgets.QMessageBox.information(self, "Spatial pattern", "No partner types to test.")
+            return
+        order = [t for t in self.type_order if t in details]
+        PlotDialog(spatial_maps_figure(summary, details, tuv[:, :2], self.colors, order,
+                                       origin=None if origin is None else origin[:2]), "Partners in the retinal plane", self).show()
+        if any("L" in d for d in details.values()):
+            PlotDialog(spatial_l_figure(details, self.colors, order), "Clustering scale of contacts (L function)", self).show()
+        table = summary[["type", "partners", "contacts", "somata_in_mosaic", "fraction_contacted"]].copy()
+        if radial is not None:
+            S, C, ext = radial
+            PlotDialog(radial_figure(S, C, ext, self.colors, order), "Centre vs periphery by partner type", self).show()
+            PlotDialog(orientation_figure(S, C, ext, self.colors, order), "Direction / orientation by partner type", self).show()
+            table = S[["type", "partners", "median_r_um", "centre_periphery", "orientation"]].merge(
+                table.drop(columns="partners"), on="type", how="left")
+            self.log(f"centre/periphery and direction measured from the {origin_src}; field radius (95 % of arbor) {ext['r_field']:.0f} µm")
+        else:
+            S = C = None
+            self.log("centre/periphery and direction skipped: set an origin (section 3) on the soma first")
+        self.spatial = (summary, contacts, S, C)
+        SummaryDialog(table, "Spatial pattern per partner type", self).show()
+        self.log("spatial pattern per type (999 random draws; Bonferroni-corrected verdicts, full p-values in Export tables):\n"
+                 + table.to_string(index=False))
+
+    def show_mixing(self):
+        from ..core import spatial
+        from .plots import two_type_figure
+        R, s = self.R, self.ctx.settings
+        a, b = self.cb_mix_a.currentText(), self.cb_mix_b.currentText()
+        if not a or not b or a == b:
+            QtWidgets.QMessageBox.information(self, "Two types", "Choose two different partner types.")
+            return
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            o = spatial.two_type_mixing(spatial.partner_contacts(R, s.voxel_nm), a, b)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        tuv = getattr(R, "target_uvw", None)
+        PlotDialog(two_type_figure(o, self.colors, None if tuv is None else tuv[:, :2]), f"{a} vs {b}: mixed or segregated?", self).show()
+        if "same_nn" not in o:
+            self.log(f"{a} vs {b}: {o['verdict']}")
+            return
+        keys = ["type_a", "type_b", "n_a", "n_b", "verdict", "same_nn", "same_nn_null", "p_segregated", "p_intermixed",
+                "dist_a_to_b_um", "dist_a_to_b_null_um", "p_a_near_b", "p_a_far_from_b",
+                "dist_b_to_a_um", "dist_b_to_a_null_um", "p_b_near_a", "p_b_far_from_a",
+                "site_radius", "n_sites", "n_sites_mixed", "n_single_contacts"]
+        row = {k: o[k] for k in keys}
+        for r, f_, lo, hi, pm, pl in zip(o["radii"], o["mixed_frac"], o["mixed_lo"], o["mixed_hi"], o["p_more_mixed"], o["p_less_mixed"]):
+            row[f"mixed_sites_{r:g}um"] = f_
+            row[f"mixed_sites_{r:g}um_random95"] = f"{lo:.2f}-{hi:.2f}"
+            row[f"p_more_mixed_{r:g}um"] = pm
+            row[f"p_less_mixed_{r:g}um"] = pl
+        self.mixing = pd.DataFrame([row]) if self.mixing is None else pd.concat([self.mixing, pd.DataFrame([row])], ignore_index=True)
+        self.log(f"{a} ({o['n_a']}) vs {b} ({o['n_b']}) — {o['verdict']}\n"
+                 f"  same-type nearest neighbour {o['same_nn']:.0%} (random {o['same_nn_null']:.0%}); p segregated {o['p_segregated']:.3g}, intermixed {o['p_intermixed']:.3g}\n"
+                 f"  {a}→nearest {b} {o['dist_a_to_b_um']:.1f} µm (random {o['dist_a_to_b_null_um']:.1f}, p closer {o['p_a_near_b']:.3g}); "
+                 f"{b}→nearest {a} {o['dist_b_to_a_um']:.1f} µm (random {o['dist_b_to_a_null_um']:.1f}, p closer {o['p_b_near_a']:.3g})\n"
+                 f"  sites (gaps ≤ {o['site_radius']:g} µm): {o['n_sites_mixed']}/{o['n_sites']} have both types; "
+                 f"{o['n_single_contacts']} contacts stand alone")
+
+    def show_schematic(self):
+        from .plots import network_schematic_figure, network_table
+        types = [t for t in self._checked_types() if t not in ("no partner",)]
+        if not types:
+            QtWidgets.QMessageBox.information(self, "Network schematic", "Tick at least one partner type.")
+            return
+        R = self.R
+        fig = network_schematic_figure(R, self.colors, types, self.ctx.settings, target_name=f"target {R.target}")
+        PlotDialog(fig, "Network schematic (side view)", self).show()
+        self.network = network_table(R, types)
+        self.log("network schematic: " + ", ".join(f"{r.type} {r.synapses} syn @ {r.syn_depth:.2f}" for r in self.network.itertuples()))
+
     def show_depth(self):
         s = self.ctx.settings
         edges, centres, _ = profile_bins(s)
@@ -433,8 +563,34 @@ class PartnersTab(QtWidgets.QWidget):
         if self.R.cv_report:
             with open(os.path.join(d, "classifier_report.txt"), "w") as f:
                 f.write(f"cross-validated accuracy: {self.R.cv_accuracy:.3f}\n\n{self.R.cv_report}")
+        if getattr(self, "spatial", None) is not None:
+            summary, contacts, S, C = self.spatial
+            summary.to_csv(os.path.join(d, "spatial_clustering.csv"), index=False)
+            (C if C is not None else contacts).to_csv(os.path.join(d, "partner_contacts_xy.csv"), index=False)
+            if S is not None:
+                S.to_csv(os.path.join(d, "spatial_centre_orientation.csv"), index=False)
+        if getattr(self, "network", None) is not None:
+            self.network.to_csv(os.path.join(d, "network_schematic_table.csv"), index=False)
+        if getattr(self, "mixing", None) is not None:
+            self.mixing.to_csv(os.path.join(d, "two_type_mixing.csv"), index=False)
         self.viewer.screenshot(os.path.join(d, "partners_3d.png"))
         self.log(f"exported to {d}")
+
+
+class SummaryDialog(QtWidgets.QDialog):
+    def __init__(self, df, title, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(1150, min(700, 130 + 30 * len(df)))
+        lay = QtWidgets.QVBoxLayout(self)
+        table, model = make_table()
+        model.set(df.round(3))
+        table.resizeColumnsToContents()
+        lay.addWidget(table)
+        note = QtWidgets.QLabel("One point per partner cell (its contact on the target). Verdicts use Bonferroni-corrected p < 0.05 "
+                                "against random partners and, for direction, also against the target arbor. Full p-values: Export tables.")
+        note.setWordWrap(True)
+        lay.addWidget(note)
 
 
 def QtGui_color(hexcol):

@@ -54,7 +54,14 @@ For a cell annotated with **line annotations** in Neuroglancer (one end on the t
 2. **Analyse partners** – looks up the segment at both ends of every line (current root IDs), identifies the target cell, looks every partner up in the manual and machine cell-type tables, fits the ChAT surfaces from nearby SACs, measures the stratification of bipolar-like partners, and classifies unlabelled ones with a classifier trained on labelled bipolars nearby (cross-validated accuracy in the log).
 3. **Partner types** – tick types to show/hide; hover any point or mesh for type and root ID. **Load partner meshes** adds the 3D partner cells for the ticked types.
 4. **Distance** – **Pick origin** and click on the target cell where the primary dendrite leaves the soma (or type a Neuroglancer voxel). **Distance plots** shows distance per type, cumulative distributions, a map around the origin, depth vs distance, and polar plots per type; the log lists KS tests per type.
-5. **Depth plots**, **Export tables** (partners, annotations with distances, classifier report, screenshot).
+5. **Spatial pattern in x–y** – per ticked partner type, with one point per partner cell (its contact on the target):
+   - *clustered or even*: are the contacts closer together or further apart than those of random partners, and does the cell contact a clump or an evenly spread part of that type's mosaic under its arbor (null weighted by how much arbor passes over each cell)? Maps per type and L-function plots;
+   - *centre or periphery*: distance of contacts from the soma, against the other partners (permutation, Mann–Whitney) and the arbor itself, with a type-vs-type matrix;
+   - *direction or orientation*: polar plots per type, tested for one preferred direction and for one axis, against random partners and against the arbor's own shape.
+   The origin is the picked origin, or otherwise the target's soma from the cell-type table. Verdicts use Bonferroni-corrected p < 0.05.
+   - **Two types: mixed or segregated?** – pick type A and B (default t3a / t3b). With contact positions fixed and the A/B labels shuffled 999 times, it tests whether neighbours tend to be the other type (intermixed, alternating) or the same type (patches), whether each A contact is closer to a B contact than chance, and what fraction of input sites hold both types over a range of site sizes, plus a cross-type L function.
+   - **Network schematic** – a side view of the target cell and one cartoon cell per ticked partner type at its measured ChAT depth (bipolar terminals at their q10–q90, synapse depths as red dots sized by synapse count). Save it as SVG or PDF from the window to edit it in Illustrator or Inkscape.
+6. **Depth plots**, **Export tables** (partners, annotations with distances, classifier report, spatial and two-type statistics with all p-values, network table, screenshot).
 
 Clicking a table row copies the root ID and centres the view on that partner.
 
