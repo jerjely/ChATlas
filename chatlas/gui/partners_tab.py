@@ -137,8 +137,11 @@ class PartnersTab(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "Could not read state", str(e))
             return
         p = self.parsed
+        segs = p["segments"]
+        seg_txt = ", ".join(map(str, segs)) if len(segs) <= 3 else f"{len(segs)} selected (not used for the analysis)"
         self.lbl_state.setText(f"<b>{os.path.basename(path)}</b><br>{len(p['lines'])} line annotations "
-                               f"(layer '{p['layer']}')<br>segment(s) in link: {', '.join(map(str, p['segments'])) or '-'}")
+                               f"(layer '{p['layer']}')<br>segments in link: {seg_txt or '-'}")
+        self.lbl_state.setToolTip(", ".join(map(str, segs)))
         self.btn_run.setEnabled(len(p["lines"]) > 0)
         self.log(f"loaded state {path}: {len(p['lines'])} line annotations")
 
