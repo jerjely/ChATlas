@@ -39,8 +39,14 @@ def run(*cmd):
 
 def wheels(repo, out_zip):
     py = sys.executable
-    before = {d["name"].lower() for d in json.loads(subprocess.check_output([py, "-m", "pip", "list", "--format=json"]))}
-    run(py, "-m", "pip", "install", "--disable-pip-version-check", *PIP_PACKAGES)
+    installed = json.loads(subprocess.check_output([py, "-m", "pip", "list", "--format=json"]))
+    before = {d["name"].lower() for d in installed}
+    # pip must not upgrade or replace anything conda installed (mixing two versions of e.g. pandas breaks the
+    # packed environment): pin every installed package to its conda version
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as c:
+        c.write("\n".join(f"{d['name']}=={d['version']}" for d in installed))
+        constraints = c.name
+    run(py, "-m", "pip", "install", "--disable-pip-version-check", "-c", constraints, *PIP_PACKAGES)
     after = json.loads(subprocess.check_output([py, "-m", "pip", "list", "--format=json"]))
     added = [f"{d['name']}=={d['version']}" for d in after if d["name"].lower() not in before]
     print("pip-only packages:", added, flush=True)

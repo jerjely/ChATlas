@@ -1,6 +1,6 @@
 # Builds self-contained ChATlas installers on GitHub's machines and attaches them to a release.
 #   Windows .exe (x86_64, Inno Setup: upgrades in place), macOS .pkg (Apple silicon) and macOS .pkg (Intel).
-# Trigger: push a version tag, e.g.  git tag v1.7.1 && git push origin v1.7.1
+# Trigger: push a version tag, e.g.  git tag v1.7.2 && git push origin v1.7.2
 # (the tag must match __version__ in chatlas/__init__.py). Can also be run by hand from the Actions tab
 # (then the installers are only kept as workflow artifacts, no release is made).
 name: Build installers
@@ -102,9 +102,12 @@ jobs:
         run: |
           mkdir -p wh dist
           python -c "import zipfile; zipfile.ZipFile('installer/wheelhouse.zip').extractall('wh')"
-          conda run -n probe python -m pip install --no-index --no-deps $(find wh -name '*.whl')
-          conda run -n probe python -c "import chatlas, caveclient, cloudvolume, pyvistaqt; print('env ok', chatlas.__version__)"
-          conda-pack -n probe --format no-archive -o dist/env --ignore-missing-files
+          # a fresh environment (the probe one was used to resolve the wheels), then only the bundled wheels
+          conda create -y -n pack --file specs.txt
+          conda run -n pack python -m pip install --no-index --no-deps $(find wh -name '*.whl')
+          conda run -n pack python -m pip check || true
+          conda run -n pack python -c "import chatlas, caveclient, cloudvolume, pyvistaqt, pandas; print('env ok', chatlas.__version__, 'pandas', pandas.__version__)"
+          conda-pack -n pack --format no-archive -o dist/env
           cp chatlas/assets/chatlas.ico dist/env/
           ls dist/env | head -50
 
