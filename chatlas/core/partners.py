@@ -84,7 +84,8 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
     lab = labels
     partners = (ann[ann.partner != 0].groupby("partner")
                 .agg(n_annotations=("partner", "size")).reset_index().rename(columns={"partner": "root_id"}))
-    partners = partners.merge(lab[["root_id", "cls", "label", "manual_type", "auto_type", "x", "y", "z"]], on="root_id", how="left")
+    lab_cols = [c for c in ["root_id", "cls", "label", "manual_class", "manual_type", "auto_class", "auto_type", "x", "y", "z"] if c in lab]
+    partners = partners.merge(lab[lab_cols], on="root_id", how="left")
     partners["cls"] = partners["cls"].fillna("not in tables")
 
     # 3. ChAT frame from SACs around the annotations
@@ -177,8 +178,13 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
     final["source"] = np.where(final.label.notna(), "manual",
                       np.where(final.predicted.notna() & (final.p >= 0.6) & final.label.isna(), "classifier",
                       np.where(final.auto_type.notna(), "machine", "none")))
+    # class from the same table as the type (manual type -> manual class, machine type -> machine class)
     final["class"] = final["cls"]
-    final.loc[(final["class"] == "not in tables") & (final.source == "classifier"), "class"] = "BC (predicted)"
+    if "manual_class" in final and "auto_class" in final:
+        final.loc[final.source == "manual", "class"] = final["manual_class"]
+        final.loc[final.source == "machine", "class"] = final["auto_class"]
+        final["class"] = final["class"].fillna(final["cls"])
+    final.loc[final.source == "classifier", "class"] = "BC (predicted)"
     final = final.sort_values("n_annotations", ascending=False).reset_index(drop=True)
 
     ann = ann.merge(final[["root_id", "best_type", "class"]], left_on="partner", right_on="root_id", how="left").drop(columns="root_id")

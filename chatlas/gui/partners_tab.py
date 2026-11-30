@@ -7,7 +7,7 @@ from qtpy import QtCore, QtWidgets
 
 from ..core.chat import profile_bins
 from ..core.partners import distances_from, parse_state, run_partner_pipeline
-from .common import CLASS_COLORS, PlotDialog, hrow, make_table, ngl_open, run_in_thread, type_colors
+from .common import CLASS_COLORS, class_group, CLASS_GROUPS, ClassTypePicker, hrow, make_table, ngl_open, PlotDialog, run_in_thread, type_colors
 from .plots import depth_figure, distance_figure, path_vs_straight_figure, polar_figure
 from .viewer import Viewer3D
 
@@ -55,6 +55,13 @@ class PartnersTab(QtWidgets.QWidget):
         self.types = QtWidgets.QListWidget()
         self.types.setMinimumHeight(220)
         b_all, b_none = QtWidgets.QPushButton("All"), QtWidgets.QPushButton("None")
+        self.btn_groups = {}
+        for g in CLASS_GROUPS:
+            b = QtWidgets.QPushButton(g)
+            b.setToolTip(f"Tick / untick all {g} partner types" if g != "other" else
+                         "Tick / untick all other partner types (unclassified, not in the tables, …)")
+            b.clicked.connect(lambda _=False, g=g: self._toggle_group(g))
+            self.btn_groups[g] = b
         self.chk_target = QtWidgets.QCheckBox("Target cell mesh"); self.chk_target.setChecked(True)
         self.chk_surf = QtWidgets.QCheckBox("ChAT surfaces"); self.chk_surf.setChecked(True)
         self.chk_points = QtWidgets.QCheckBox("Annotation points"); self.chk_points.setChecked(True)
@@ -65,7 +72,7 @@ class PartnersTab(QtWidgets.QWidget):
         self.btn_spatial = QtWidgets.QPushButton("Spatial pattern in x–y (checked types)…")
         self.btn_spatial.setToolTip("Do the partners of each type cluster in the retinal plane, or form an even mosaic?\n"
                                     "Tests the contacts on the target and the partner somata against random partners.")
-        self.cb_mix_a, self.cb_mix_b = QtWidgets.QComboBox(), QtWidgets.QComboBox()
+        self.cb_mix_a, self.cb_mix_b = ClassTypePicker(), ClassTypePicker()
         self.btn_mix = QtWidgets.QPushButton("Two types: mixed or segregated?…")
         self.btn_mix.setToolTip("Are the contacts of type A and type B intermixed (alternating, both at every input site)\n"
                                 "or segregated into patches? Positions stay fixed, A/B labels are shuffled 999 times.")
@@ -76,8 +83,8 @@ class PartnersTab(QtWidgets.QWidget):
         self.btn_schema.setToolTip("Cartoon of the target cell and one cell per partner type at its measured ChAT depth.\n"
                                    "Save it as SVG or PDF from the window's save button to edit it further.")
         self.btn_schema.setEnabled(False)
-        for w in (self.types, hrow(b_all, b_none, None), self.chk_target, self.chk_surf, self.chk_points, self.chk_hover, self.btn_meshes, self.btn_ngl, self.btn_spatial,
-                  hrow("A", self.cb_mix_a, "B", self.cb_mix_b), self.btn_mix, self.btn_schema):
+        for w in (self.types, hrow(b_all, b_none, *self.btn_groups.values(), None), self.chk_target, self.chk_surf, self.chk_points, self.chk_hover, self.btn_meshes, self.btn_ngl, self.btn_spatial,
+                  hrow("A", self.cb_mix_a), hrow("B", self.cb_mix_b), self.btn_mix, self.btn_schema):
             l2.addWidget(w)
         L.addWidget(g2)
 
@@ -199,6 +206,7 @@ class PartnersTab(QtWidgets.QWidget):
         for t, r in cnt.iterrows():
             it = QtWidgets.QListWidgetItem(f"{t}   [{r.cls}]   {r.cells} cells · {r.annotations} ann.")
             it.setData(QtCore.Qt.UserRole, t)
+            it.setData(QtCore.Qt.UserRole + 1, "other" if t in ("unknown", "no partner") else class_group(r.cls))
             it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
             it.setCheckState(QtCore.Qt.Checked)
             it.setForeground(QtGui_color(self.colors[t]))
@@ -207,12 +215,13 @@ class PartnersTab(QtWidgets.QWidget):
         cols = ["root_id", "best_type", "class", "source", "n_annotations", "label", "auto_type", "predicted", "p", "median", "term_diam_um", "qc"]
         self.model.set(P[[c for c in cols if c in P]])
         self.draw_scene()
-        mix_types = [t for t in self.type_order if t not in ("unknown", "no partner")]
+        mix = [(t, r.cls, r.cells) for t, r in cnt.iterrows() if t not in ("unknown", "no partner")]
+        mix_types = [m[0] for m in mix]
         for cb in (self.cb_mix_a, self.cb_mix_b):
-            cb.clear(); cb.addItems(mix_types)
+            cb.set_types(mix, keep=False)
         da = "t3a" if "t3a" in mix_types else (mix_types[0] if mix_types else "")
         db = "t3b" if "t3b" in mix_types else next((t for t in mix_types if t != da), "")
-        self.cb_mix_a.setCurrentText(da); self.cb_mix_b.setCurrentText(db)
+        self.cb_mix_a.set_current(da); self.cb_mix_b.set_current(db)
         self.mixing = None
         for b in (self.btn_meshes, self.btn_ngl, self.btn_spatial, self.btn_mix, self.btn_schema, self.btn_pick, self.btn_set, self.btn_depth, self.btn_export):
             b.setEnabled(True)
@@ -251,6 +260,19 @@ class PartnersTab(QtWidgets.QWidget):
             if it.checkState() == QtCore.Qt.Checked:
                 out.append(it.data(QtCore.Qt.UserRole))
         return out
+
+    def _toggle_group(self, g):
+        """Tick all types of a class (BC / AC / RGC / other); if they are all ticked already, untick them."""
+        items = [self.types.item(i) for i in range(self.types.count())
+                 if self.types.item(i).data(QtCore.Qt.UserRole + 1) == g]
+        if not items:
+            return
+        on = not all(it.checkState() == QtCore.Qt.Checked for it in items)
+        self.types.blockSignals(True)
+        for it in items:
+            it.setCheckState(QtCore.Qt.Checked if on else QtCore.Qt.Unchecked)
+        self.types.blockSignals(False)
+        self._apply_visibility()
 
     def _check_all(self, on):
         self.types.blockSignals(True)
@@ -504,7 +526,7 @@ class PartnersTab(QtWidgets.QWidget):
         from ..core import spatial
         from .plots import two_type_figure
         R, s = self.R, self.ctx.settings
-        a, b = self.cb_mix_a.currentText(), self.cb_mix_b.currentText()
+        a, b = self.cb_mix_a.current_type(), self.cb_mix_b.current_type()
         if not a or not b or a == b:
             QtWidgets.QMessageBox.information(self, "Two types", "Choose two different partner types.")
             return

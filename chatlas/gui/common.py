@@ -217,3 +217,99 @@ def ngl_open(owner, segments, point_layers=None, position=None, layer_name="cell
         owner.log(f"opened {len(segments)} cells in Neuroglancer (link copied): {url[:120]}{'…' if len(url) > 120 else ''}")
     except Exception as e:
         QtWidgets.QMessageBox.critical(owner, "Neuroglancer", str(e)[:2000])
+
+
+# ---------------------------------------------------------------------------------------------
+# class → type picking (BC / AC / RGC / other), used wherever a cell type is chosen
+# ---------------------------------------------------------------------------------------------
+CLASS_GROUPS = ("BC", "AC", "RGC", "other")
+
+
+def class_group(cls):
+    """Map a table class (e.g. 'BC', 'RGC', 'AC', 'unclassified', 'not in tables') to BC / AC / RGC / other."""
+    import re
+    words = set(re.split(r"[^A-Z]+", str(cls or "").upper()))   # e.g. "BC (predicted)" -> {"BC", "PREDICTED"}
+    hits = [g for g, keys in (("RGC", {"RGC", "GANGLION"}), ("BC", {"BC", "BIPOLAR"}), ("AC", {"AC", "AMACRINE"}))
+            if words & keys]
+    return hits[0] if len(hits) == 1 else "other"          # none, or filed under several classes
+
+
+class ClassTypePicker(QtWidgets.QWidget):
+    """A class combo (all / BC / AC / RGC / other) and a type combo showing only that class's types."""
+    changed = QtCore.Signal()
+
+    def __init__(self, editable=False, parent=None):
+        super().__init__(parent)
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.cb_class = QtWidgets.QComboBox()
+        self.cb_class.setToolTip("Cell class: bipolar (BC), amacrine (AC), ganglion (RGC) or other")
+        self.cb_type = QtWidgets.QComboBox()
+        self.cb_type.setMaxVisibleItems(25)
+        self.cb_type.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        if editable:
+            self.cb_type.setEditable(True)
+            self.cb_type.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+        lay.addWidget(self.cb_class)
+        lay.addWidget(self.cb_type, 1)
+        self.rows = []                                    # (type, class, group, n)
+        self.cb_class.currentIndexChanged.connect(self._fill)
+        self.cb_type.currentIndexChanged.connect(lambda *_: self.changed.emit())
+
+    def set_types(self, rows, keep=True):
+        """rows: iterable of (type, class, n). Keeps the current selection when possible."""
+        cur = self.current_type() if keep else ""
+        self.rows = [(str(t), str(c), class_group(c), int(n)) for t, c, n in rows]
+        grp = self.cb_class.currentData()
+        self.cb_class.blockSignals(True)
+        self.cb_class.clear()
+        self.cb_class.addItem(f"all classes ({sum(r[3] for r in self.rows):,})", None)
+        for g in CLASS_GROUPS:
+            n = sum(r[3] for r in self.rows if r[2] == g)
+            if n:
+                self.cb_class.addItem(f"{g} ({n:,})", g)
+        i = self.cb_class.findData(grp)
+        self.cb_class.setCurrentIndex(i if i >= 0 else 0)
+        self.cb_class.blockSignals(False)
+        self._fill(select=cur)
+
+    def _fill(self, *_, select=None):
+        cur = select if select is not None else self.current_type()
+        g = self.cb_class.currentData()
+        rows = [r for r in self.rows if g is None or r[2] == g]
+        rows.sort(key=lambda r: (CLASS_GROUPS.index(r[2]), -r[3]))
+        self.cb_type.blockSignals(True)
+        self.cb_type.clear()
+        for t, c, grp, n in rows:
+            self.cb_type.addItem(f"{t}  ({c} · {n:,})" if g is None else f"{t}  ({n:,})", t)
+        i = self.cb_type.findData(cur) if cur else -1
+        if i >= 0:
+            self.cb_type.setCurrentIndex(i)
+        elif cur and self.cb_type.isEditable() and not any(r[0] == cur for r in self.rows):
+            self.cb_type.setEditText(cur)                 # a typed name that is not in the tables
+        elif self.cb_type.count():
+            self.cb_type.setCurrentIndex(0)               # the class changed: first (largest) type of that class
+        self.cb_type.blockSignals(False)
+        self.changed.emit()
+
+    def current_type(self):
+        i = self.cb_type.currentIndex()
+        txt = self.cb_type.currentText()
+        if i >= 0 and self.cb_type.itemText(i) == txt and self.cb_type.itemData(i):
+            return self.cb_type.itemData(i)
+        return txt.split("  (")[0].strip()
+
+    def set_current(self, t, emit=True):
+        if not t:
+            return
+        i = self.cb_type.findData(t)
+        if i < 0 and self.cb_class.currentData() is not None and any(r[0] == t for r in self.rows):
+            self.cb_class.blockSignals(True); self.cb_class.setCurrentIndex(0); self.cb_class.blockSignals(False)
+            self._fill(select=t)
+            return
+        if i >= 0:
+            self.cb_type.setCurrentIndex(i)
+        elif self.cb_type.isEditable():
+            self.cb_type.setEditText(t)
+        if emit:
+            self.changed.emit()

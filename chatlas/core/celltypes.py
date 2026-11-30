@@ -4,12 +4,22 @@ import pandas as pd
 
 
 def type_catalog(labels, source="manual+machine"):
-    """Counts per class and type."""
+    """Cells per type, each type under one class: the class most of its cells have, taken from the same
+    table as the type (manual type -> manual class, machine type -> machine class)."""
     col = "label" if source == "manual" else "any_type"
-    cls = labels["manual_class"].fillna(labels["auto_class"]) if source != "manual" else labels["manual_class"]
-    df = pd.DataFrame({"class": cls.fillna("unclassified"), "type": labels[col]}).dropna(subset=["type"])
+    if source == "manual":
+        cls = labels["manual_class"]
+    elif "type_class" in labels:
+        cls = labels["type_class"]
+    else:
+        cls = labels["manual_class"].where(labels["label"].notna(), labels["auto_class"])
+    df = pd.DataFrame({"class": cls.fillna("unclassified").astype(str), "type": labels[col]}).dropna(subset=["type"])
     df = df[df["type"].astype(str).str.len() > 0]
-    return df.groupby(["class", "type"]).size().rename("n").reset_index().sort_values(["class", "n"], ascending=[True, False])
+    df.loc[df["class"].str.contains("|", regex=False), "class"] = "unclassified"   # cells filed under several classes
+    major = df.groupby("type")["class"].agg(lambda c: c.value_counts().index[0])
+    out = df.groupby("type").size().rename("n").reset_index()
+    out["class"] = out["type"].map(major)
+    return out[["class", "type", "n"]].sort_values(["class", "n"], ascending=[True, False]).reset_index(drop=True)
 
 
 def cells_of_type(labels, cell_type, center_vox, radius_um, vox_nm, source="manual+machine"):

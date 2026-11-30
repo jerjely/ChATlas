@@ -134,4 +134,9 @@ def merge_labels(man_raw, aut_raw):
     lab["label"] = lab["manual_type"].where(lab["manual_type"].notna() & ~conflict)
     lab["cls"] = lab["manual_class"].fillna(lab["auto_class"]).replace({"": "unclassified", "nan": "unclassified"})
     lab["any_type"] = lab["label"].fillna(lab["auto_type"])
-    return lab[["root_id", "cls", "label", "manual_class", "manual_type", "auto_class", "auto_type", "any_type", "x", "y", "z"]]
+    # the class of the table the type came from (cls above prefers the manual class even when the type is
+    # the machine one, e.g. when the manual types disagree), so a type is never filed under another class
+    lab["type_class"] = lab["manual_class"].where(lab["label"].notna(), lab["auto_class"])
+    lab["type_class"] = lab["type_class"].fillna(lab["cls"]).replace({"": "unclassified", "nan": "unclassified"})
+    return lab[["root_id", "cls", "label", "manual_class", "manual_type", "auto_class", "auto_type", "any_type",
+                "type_class", "x", "y", "z"]]

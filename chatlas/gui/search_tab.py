@@ -6,8 +6,9 @@ import pandas as pd
 from matplotlib.figure import Figure
 from qtpy import QtCore, QtWidgets
 
+from ..core.celltypes import type_catalog
 from ..core.search import run_search
-from .common import PALETTE, PlotDialog, hrow, make_table, ngl_open, run_in_thread
+from .common import PALETTE, ClassTypePicker, PlotDialog, hrow, make_table, ngl_open, run_in_thread
 from .viewer import Viewer3D
 
 DEFAULT_CLASSES = ["AC", "not in tables", "unclassified"]
@@ -39,13 +40,18 @@ class SearchTab(QtWidgets.QWidget):
         f2 = QtWidgets.QFormLayout(g2)
         self.rb_ref = QtWidgets.QRadioButton("from a reference type"); self.rb_ref.setChecked(True)
         self.rb_man = QtWidgets.QRadioButton("manual ChAT range")
-        self.ed_ref = QtWidgets.QComboBox(); self.ed_ref.setEditable(True); self.ed_ref.addItem("t3a")
+        self.ed_ref = ClassTypePicker(editable=True)
+        self.ed_ref.set_types([("t3a", "BC", 0)])
+        self.ed_ref.cb_type.setToolTip("Pick a type (choose the class on the left to narrow the list), or type a name.")
+        self.btn_types = QtWidgets.QPushButton("load types")
+        self.btn_types.setToolTip("Fill the list with every cell type in the tables (manual and machine)")
+        self.btn_types.clicked.connect(self.load_types)
         self.sp_nref = QtWidgets.QSpinBox(); self.sp_nref.setRange(1, 100); self.sp_nref.setValue(10)
         self.sp_lo = QtWidgets.QDoubleSpinBox(); self.sp_lo.setRange(-2, 3); self.sp_lo.setSingleStep(0.05); self.sp_lo.setValue(0.10)
         self.sp_hi = QtWidgets.QDoubleSpinBox(); self.sp_hi.setRange(-2, 3); self.sp_hi.setSingleStep(0.05); self.sp_hi.setValue(0.45)
         self.lbl_band = QtWidgets.QLabel("layer: –")
         f2.addRow(self.rb_ref)
-        f2.addRow("reference type", self.ed_ref)
+        f2.addRow("reference type", hrow(self.ed_ref, self.btn_types))
         f2.addRow("reference cells (nearest)", self.sp_nref)
         f2.addRow(self.rb_man)
         f2.addRow("ChAT from / to", hrow(self.sp_lo, self.sp_hi))
@@ -115,7 +121,7 @@ class SearchTab(QtWidgets.QWidget):
         return dict(center_vox=(float(self.ed_cx.text()), float(self.ed_cy.text())), square_um=self.sp_sq.value(),
                     sac_radius_um=max(150.0, self.sp_sq.value()),
                     band_mode="reference" if self.rb_ref.isChecked() else "manual",
-                    ref_type=self.ed_ref.currentText().strip(), n_ref=self.sp_nref.value(),
+                    ref_type=self._ref_type(), n_ref=self.sp_nref.value(),
                     band=(self.sp_lo.value(), self.sp_hi.value()), depth_margin=self.sp_margin.value(),
                     whole_ipl=self.chk_whole.isChecked(), min_span_um=self.sp_span.value(), min_frac=self.sp_frac.value(),
                     min_points=self.sp_minpts.value(), classes=cls, max_candidates=self.sp_maxc.value())
@@ -131,6 +137,42 @@ class SearchTab(QtWidgets.QWidget):
         self.worker = run_in_thread(self, run_search, self._done, self._fail, self._progress, self.log,
                                     p, self.ctx.cave, self.ctx.meshes, self.ctx.settings)
 
+    # ------------------------------------------------------------------ reference-type list
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.fill_types()                        # the tables may have been loaded in another tab meanwhile
+
+    def fill_types(self):
+        labels = self.ctx.cave._labels
+        if labels is None or getattr(self, "_types_filled_for", None) is labels:
+            return
+        cat = type_catalog(labels, "manual+machine")
+        self.ed_ref.set_types(zip(cat["type"], cat["class"], cat["n"]))
+        if not self.ed_ref.current_type():
+            self.ed_ref.set_current("t3a")
+        self._types_filled_for = labels
+        self.btn_types.setText("reload types")
+
+    def load_types(self):
+        self.btn_types.setEnabled(False)
+        self.ctx.cave.refresh_time()
+
+        def done(labels):
+            self.btn_types.setEnabled(True)
+            self._types_filled_for = None
+            self.fill_types()
+            self.log(f"reference types: {len(self.ed_ref.rows)} cell types in the tables")
+
+        def fail(msg):
+            self.btn_types.setEnabled(True)
+            self._fail(msg)
+        run_in_thread(self, lambda log, progress, cancelled: self.ctx.cave.labels(refresh=True), done, fail,
+                      self._progress, self.log)
+
+    def _ref_type(self):
+        """The chosen reference type: the list entry's type name, or what was typed."""
+        return self.ed_ref.current_type()
+
     def _progress(self, i, n, msg):
         self.prog.setMaximum(n if n > 0 else 0); self.prog.setValue(i); self.prog_lbl.setText(msg)
 
@@ -141,6 +183,7 @@ class SearchTab(QtWidgets.QWidget):
         QtWidgets.QMessageBox.critical(self, "Search failed", msg[:3000])
 
     def _done(self, R):
+        self.fill_types()                        # the search loaded the tables: offer all types from now on
         self.R = R
         self.btn_go.setEnabled(True); self.btn_cancel.setEnabled(False)
         self.prog.setMaximum(1); self.prog.setValue(1)
