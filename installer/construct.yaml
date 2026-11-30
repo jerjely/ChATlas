@@ -3,7 +3,7 @@
 # plus the pip-only packages as bundled wheels). Built in CI by .github/workflows/build-installers.yml.
 name: ChATlas
 version: {{ environ.get("CHATLAS_VERSION", "0.0.0") }}
-company: Szentágothai Research Centre, University of Pécs
+company: Szentagothai Research Centre, University of Pecs   # plain ASCII: the Windows installer garbles accents
 reverse_domain_identifier: hu.pte.chatlas
 channels:
   - conda-forge

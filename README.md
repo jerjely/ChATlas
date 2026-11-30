@@ -33,7 +33,7 @@ All screenshots show synthetic demo data, not real dataset records.
 | Mac with Intel processor | `ChATlas-<version>-MacOSX-x86_64.pkg` |
 
 The installers are not code-signed yet. On Windows, if SmartScreen appears, click **More info → Run anyway**; on macOS, **right-click the .pkg → Open** (or allow it in *System Settings → Privacy & Security*).
-Windows: shortcuts on the desktop and in the Start menu. macOS: **ChATlas** in Applications.
+Windows: **ChATlas** in the Start menu (and on the desktop unless you untick it). macOS: **ChATlas** in Applications.
 
 ### From source (with Miniconda)
 
@@ -44,7 +44,7 @@ Open **Settings**:
 - **Open token page**, log in with the Google account you use in Neuroglancer, copy the token, paste it and click **Save token**. Then **Test connection**.
 - Optional: point **mesh cache** to a folder of meshes you already downloaded, so nothing is downloaded twice. Click **Save settings**.
 
-To update: install the new version over the old one. Your data folder (`~/ChATlas`: settings, mesh cache, outputs) is never touched by installing or uninstalling.
+To update: run the new installer; it installs over the old version (Windows: into `%LOCALAPPDATA%\Programs\ChATlas`, no admin rights needed; the first 1.7 install also removes an old `ChATlas-app` installation from 1.6 and earlier). Your data folder (`~/ChATlas`: settings, mesh cache, outputs) is never touched by installing or uninstalling.
 
 ## Synapse partners
 
@@ -85,10 +85,10 @@ Every tab has an **Open in Neuroglancer** button. It builds a Neuroglancer state
 
 ## Releases (maintainers)
 
-Installers are built automatically by GitHub Actions (`.github/workflows/build-installers.yml`) with conda **constructor** (`installer/construct.yaml`):
+Installers are built automatically by GitHub Actions (`.github/workflows/build-installers.yml`) from one conda-forge environment (package list in `installer/construct.yaml`): macOS `.pkg` files with conda **constructor**; the Windows `.exe` with **conda-pack** + **Inno Setup** (`installer/chatlas.iss`), which upgrades in place. The Windows build is test-installed twice (fresh install, then an upgrade over it) before it is published.
 
 1. Set the new version in `chatlas/__init__.py` and `pyproject.toml`.
-2. Commit, then tag and push: `git tag v1.6.4 && git push origin v1.6.4` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
+2. Commit, then tag and push: `git tag v1.7.0 && git push origin v1.7.0` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
 3. About 20–30 minutes later the release appears under **Releases** with the three installers attached.
 
 The workflow can also be started by hand from the **Actions** tab (installers are then kept as workflow artifacts for one day).

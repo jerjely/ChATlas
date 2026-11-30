@@ -1,6 +1,6 @@
 # Builds self-contained ChATlas installers on GitHub's machines and attaches them to a release.
-#   Windows .exe (x86_64), macOS .pkg (Apple silicon) and macOS .pkg (Intel).
-# Trigger: push a version tag, e.g.  git tag v1.6.4 && git push origin v1.6.4
+#   Windows .exe (x86_64, Inno Setup: upgrades in place), macOS .pkg (Apple silicon) and macOS .pkg (Intel).
+# Trigger: push a version tag, e.g.  git tag v1.7.0 && git push origin v1.7.0
 # (the tag must match __version__ in chatlas/__init__.py). Can also be run by hand from the Actions tab
 # (then the installers are only kept as workflow artifacts, no release is made).
 name: Build installers
@@ -78,8 +78,9 @@ jobs:
           echo "CHATLAS_VERSION=$V" >> "$GITHUB_ENV"
           echo "Building ChATlas $V"
 
-      - name: Install constructor
-        run: conda install -y -n build constructor
+      - name: Install constructor (macOS) / conda-pack (Windows)
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then conda install -y -n build conda-pack; else conda install -y -n build constructor; fi
 
       - name: Probe environment (same packages as the installer)
         run: |
@@ -90,20 +91,53 @@ jobs:
       - name: Bundle the pip-only packages (and ChATlas) as wheels
         run: conda run -n probe python installer/build_wheelhouse.py wheels . installer/wheelhouse.zip
 
-      - name: Build installer
+      - name: Build installer (macOS, constructor .pkg)
+        if: runner.os != 'Windows'
         run: constructor installer --output-dir dist
 
-      - name: Smoke test on Windows (silent install, then import ChATlas)
+      # Windows: the same environment, packed with conda-pack and installed by Inno Setup, which
+      # upgrades an existing installation in place and creates the shortcuts itself.
+      - name: Pack the environment (Windows)
         if: runner.os == 'Windows'
-        continue-on-error: true          # informative only; never blocks the release
-        timeout-minutes: 20
+        run: |
+          mkdir -p wh dist
+          python -c "import zipfile; zipfile.ZipFile('installer/wheelhouse.zip').extractall('wh')"
+          conda run -n probe python -m pip install --no-index --no-deps $(find wh -name '*.whl')
+          conda run -n probe python -c "import chatlas, caveclient, cloudvolume, pyvistaqt; print('env ok', chatlas.__version__)"
+          conda pack -n probe --format no-archive -o dist/env --ignore-missing-files
+          cp chatlas/assets/chatlas.ico dist/env/
+          ls dist/env | head -50
+
+      - name: Build installer (Windows, Inno Setup)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $exe = (Get-ChildItem dist\*.exe | Select-Object -First 1).FullName
-          $dest = Join-Path $env:RUNNER_TEMP "chatlas_test"
-          $p = Start-Process -FilePath $exe -ArgumentList "/InstallationType=JustMe", "/RegisterPython=0", "/S", "/D=$dest" -Wait -PassThru
-          "installer exit code: $($p.ExitCode)"
-          & "$dest\python.exe" -c "import chatlas, caveclient, cloudvolume, pyvistaqt; print('installed ok', chatlas.__version__)"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DMyVersion=$env:CHATLAS_VERSION" "/DEnvDir=$((Resolve-Path dist\env).Path)" "installer\chatlas.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force dist\env
+          Get-ChildItem dist
+
+      - name: Smoke test on Windows (install, upgrade over itself, shortcuts, import ChATlas)
+        if: runner.os == 'Windows'
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $setup = "dist\ChATlas-$env:CHATLAS_VERSION-Windows-x86_64.exe"
+          $dir = "$env:LOCALAPPDATA\Programs\ChATlas"
+          foreach ($round in 1, 2) {     # the second run installs over the first: that is the upgrade path
+            $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/TASKS=desktopicon" -Wait -PassThru
+            "install round $round exit code: $($p.ExitCode)"
+            if ($p.ExitCode -ne 0) { throw "installer failed (round $round)" }
+          }
+          if (-not (Test-Path "$dir\pythonw.exe")) { throw "not installed to $dir" }
+          $lnk = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\ChATlas.lnk"
+          if (-not (Test-Path $lnk)) { throw "no Start menu shortcut" }
+          $t = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+          "shortcut: $($t.TargetPath) $($t.Arguments)"
+          & "$dir\python.exe" -s -c "import chatlas, caveclient, cloudvolume, pyvistaqt, PySide6.QtWidgets, vtk; print('installed ok', chatlas.__version__)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test on macOS (install the pkg, then import ChATlas)
         if: runner.os == 'macOS'

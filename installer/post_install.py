@@ -44,8 +44,18 @@ def asset(name):
 
 
 # ------------------------------------------------------------------ Windows
+def _powershell():
+    """Full path to PowerShell: the installer runs this script with a PATH that lacks the Windows system folders."""
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    for sub in ("System32", "Sysnative"):        # Sysnative: the 64-bit System32 seen from a 32-bit process
+        p = os.path.join(root, sub, "WindowsPowerShell", "v1.0", "powershell.exe")
+        if os.path.exists(p):
+            return p
+    return shutil.which("powershell") or shutil.which("pwsh") or "powershell"
+
+
 def _ps(cmd):
-    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+    r = subprocess.run([_powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
                        capture_output=True, text=True)
     if r.returncode != 0 or r.stderr.strip():
         log(f"PowerShell exit {r.returncode}: {r.stderr.strip()[:500]}")
