@@ -39,25 +39,25 @@ def run(*cmd):
 
 def wheels(repo, out_zip):
     py = sys.executable
-    installed = json.loads(subprocess.check_output([py, "-m", "pip", "list", "--format=json"]))
-    before = {d["name"].lower() for d in installed}
-    # pip must not upgrade or replace anything conda installed (mixing two versions of e.g. pandas breaks the
-    # packed environment): pin every installed package to its conda version
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as c:
-        c.write("\n".join(f"{d['name']}=={d['version']}" for d in installed))
-        constraints = c.name
-    run(py, "-m", "pip", "install", "--disable-pip-version-check", "-c", constraints, *PIP_PACKAGES)
-    after = json.loads(subprocess.check_output([py, "-m", "pip", "list", "--format=json"]))
-    added = [f"{d['name']}=={d['version']}" for d in after if d["name"].lower() not in before]
+    pl = lambda: {d["name"].lower(): d["version"] for d in json.loads(subprocess.check_output([py, "-m", "pip", "list", "--format=json"]))}
+    before = pl()
+    run(py, "-m", "pip", "install", "--disable-pip-version-check", *PIP_PACKAGES)
+    after = pl()
+    added = [f"{n}=={v}" for n, v in after.items() if n not in before]
+    # conda packages that pip upgraded or downgraded for the pip-only packages: bundle those wheels too, and
+    # list them, so the Windows build can remove conda's copy first (never two versions mixed in one package)
+    replaced = sorted(n for n, v in after.items() if n in before and before[n] != v)
     print("pip-only packages:", added, flush=True)
+    print("conda packages replaced by pip:", [f"{n} {before[n]} -> {after[n]}" for n in replaced], flush=True)
     with tempfile.TemporaryDirectory() as td:
-        run(py, "-m", "pip", "wheel", "--no-deps", "-w", td, *added)
+        run(py, "-m", "pip", "wheel", "--no-deps", "-w", td, *added, *[f"{n}=={after[n]}" for n in replaced])
         run(py, "-m", "pip", "wheel", "--no-deps", "-w", td, repo)
         with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as z:
             for f in sorted(os.listdir(td)):
                 if f.endswith(".whl"):
                     z.write(os.path.join(td, f), f)
                     print("  bundled", f)
+            z.writestr("replaced.txt", "\n".join(replaced) + ("\n" if replaced else ""))
     print("wrote", out_zip)
 
 

@@ -1,6 +1,6 @@
 # Builds self-contained ChATlas installers on GitHub's machines and attaches them to a release.
 #   Windows .exe (x86_64, Inno Setup: upgrades in place), macOS .pkg (Apple silicon) and macOS .pkg (Intel).
-# Trigger: push a version tag, e.g.  git tag v1.7.2 && git push origin v1.7.2
+# Trigger: push a version tag, e.g.  git tag v1.7.3 && git push origin v1.7.3
 # (the tag must match __version__ in chatlas/__init__.py). Can also be run by hand from the Actions tab
 # (then the installers are only kept as workflow artifacts, no release is made).
 name: Build installers
@@ -104,6 +104,12 @@ jobs:
           python -c "import zipfile; zipfile.ZipFile('installer/wheelhouse.zip').extractall('wh')"
           # a fresh environment (the probe one was used to resolve the wheels), then only the bundled wheels
           conda create -y -n pack --file specs.txt
+          # conda packages that pip replaces (e.g. a newer pandas): remove conda's copy first, so the packed
+          # environment never holds files from two versions of one package
+          if [[ -s wh/replaced.txt ]]; then
+            echo "replacing conda packages with pip wheels: $(tr '\n' ' ' < wh/replaced.txt)"
+            while read -r pkg; do [[ -n "$pkg" ]] && { conda remove -y -n pack --force "$pkg" || echo "::warning::could not remove conda package $pkg"; }; done < wh/replaced.txt
+          fi
           conda run -n pack python -m pip install --no-index --no-deps $(find wh -name '*.whl')
           conda run -n pack python -m pip check || true
           conda run -n pack python -c "import chatlas, caveclient, cloudvolume, pyvistaqt, pandas; print('env ok', chatlas.__version__, 'pandas', pandas.__version__)"
