@@ -100,7 +100,9 @@ def _fit_surface(P, s):
     GU, GV = np.meshgrid(gu, gv, indexing="ij")
     W = np.where(np.isnan(W), poly(GU.ravel(), GV.ravel()).reshape(W.shape), W)
     interp = RegularGridInterpolator((gu, gv), W, bounds_error=False, fill_value=None)
-    surf = lambda uu, vv: interp(np.column_stack([np.ravel(uu), np.ravel(vv)]))
+    # outside the fitted grid, hold the edge value instead of extrapolating its slope (a small tilt at the
+    # edge would otherwise become a large depth error a few hundred µm away)
+    surf = lambda uu, vv: interp(np.column_stack([np.clip(np.ravel(uu), gu[0], gu[-1]), np.clip(np.ravel(vv), gv[0], gv[-1])]))
     resid = c2[:, 2] - surf(c2[:, 0], c2[:, 1])
     return surf, c2, float(np.sqrt(np.mean(resid**2)))
 
@@ -169,7 +171,32 @@ def profile_bins(s):
     return edges, centres, [f"p{c:+.2f}" for c in centres]
 
 
-def features(P_uvw, frame, s):
+def arbor_mask(d, P_uvw, s, soma_uvw=None):
+    """Points that belong to the dendritic arbor: inside the IPL proper and away from the soma."""
+    lo, hi = getattr(s, "arbor_range", (-0.95, 1.95))
+    m = (d >= lo) & (d <= hi)
+    if soma_uvw is not None and np.all(np.isfinite(soma_uvw)):
+        r = getattr(s, "soma_exclude_um", 9.0)
+        m &= ((np.asarray(P_uvw)[:, :3] - np.asarray(soma_uvw)[:3]) ** 2).sum(1) > r * r
+    return m
+
+
+def second_peak(sm, centres, ip, min_sep=0.5, min_rel=0.25, max_dip=0.7):
+    """A second stratification peak (bistratified cells): a local maximum >= min_sep away from the main peak,
+    at least min_rel of its height, with a dip between them below max_dip of the smaller peak. None if absent."""
+    best = None
+    for j in range(1, len(sm) - 1):
+        if sm[j] < sm[j - 1] or sm[j] < sm[j + 1] or abs(centres[j] - centres[ip]) < min_sep or sm[j] < min_rel * sm[ip]:
+            continue
+        a, b = sorted((ip, j))
+        if sm[a:b + 1].min() > max_dip * sm[j]:
+            continue
+        if best is None or sm[j] > sm[best]:
+            best = j
+    return None if best is None else float(centres[best])
+
+
+def features(P_uvw, frame, s, soma_uvw=None):
     edges, centres, cols = profile_bins(s)
     d, cov = frame.depth(P_uvw)
     sel = (d >= s.ipl_range[0]) & (d <= s.ipl_range[1])
@@ -177,16 +204,21 @@ def features(P_uvw, frame, s):
     h, _ = np.histogram(d[sel], bins=edges)
     prof = h / max(h.sum(), 1)
     f.update(dict(zip(cols, prof)))
-    if sel.sum() >= 10:
-        sm = np.convolve(prof, [1, 2, 1], mode="same")
+    arb = sel & arbor_mask(d, P_uvw, s, soma_uvw) & cov      # depth numbers only where the surfaces are fitted
+    ha, _ = np.histogram(d[arb], bins=edges)
+    if arb.sum() >= 10:
+        sm = np.convolve(ha / max(ha.sum(), 1), [1, 2, 1], mode="same")
         ip = int(np.argmax(sm))
+        p2 = second_peak(sm, centres, ip)
+        if p2 is not None:
+            f["peak2"] = p2
         thr = s.terminal_frac * sm[ip]
         lo_i, hi_i = ip, ip
         while lo_i > 0 and sm[lo_i - 1] > thr:
             lo_i -= 1
         while hi_i < len(sm) - 1 and sm[hi_i + 1] > thr:
             hi_i += 1
-        term = sel & (d >= edges[lo_i]) & (d <= edges[hi_i + 1])
+        term = arb & (d >= edges[lo_i]) & (d <= edges[hi_i + 1])
         ds = d[term]
         f.update(peak=float(centres[ip]), median=float(np.median(ds)), q10=float(np.quantile(ds, 0.1)),
                  q90=float(np.quantile(ds, 0.9)), thickness=float(np.quantile(ds, 0.9) - np.quantile(ds, 0.1)))

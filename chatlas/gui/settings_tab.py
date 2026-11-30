@@ -11,7 +11,15 @@ class SettingsTab(QtWidgets.QWidget):
         super().__init__(parent)
         self.ctx, self.log = ctx, log
         s = ctx.settings
-        lay = QtWidgets.QVBoxLayout(self)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QtWidgets.QScrollArea()          # scroll instead of squeezing the rows when the window is short
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        outer.addWidget(scroll)
+        page = QtWidgets.QWidget()
+        scroll.setWidget(page)
+        lay = QtWidgets.QVBoxLayout(page)
 
         g = QtWidgets.QGroupBox("Dataset")
         f = QtWidgets.QFormLayout(g)
@@ -43,6 +51,7 @@ class SettingsTab(QtWidgets.QWidget):
 
         g3 = QtWidgets.QGroupBox("Folders and performance")
         f3 = QtWidgets.QFormLayout(g3)
+        f3.setVerticalSpacing(8)
         self.ed_cache = QtWidgets.QLineEdit(s.mesh_cache)
         b_cache = QtWidgets.QPushButton("…")
         self.ed_out = QtWidgets.QLineEdit(s.output_dir)

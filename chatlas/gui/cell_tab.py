@@ -142,7 +142,9 @@ class CellTab(QtWidgets.QWidget):
                                                 k_per_point=1, max_per_layer=max(s.max_sacs_per_layer, len(qp)))
                 for rid, d in out.items():
                     if refit or "feat" not in d:
-                        d["feat"] = arbor_features(d["P"], d["W"], frame, s)
+                        soma = d["info"].get("soma")
+                        soma_um = np.asarray(soma, float) * np.asarray(s.voxel_nm, float) / 1000 if soma else None
+                        d["feat"] = arbor_features(d["P"], d["W"], frame, s, soma_um=soma_um)
             return frame, out
 
         self.btn_open.setEnabled(False); self.btn_cancel.setEnabled(True)
@@ -175,7 +177,8 @@ class CellTab(QtWidgets.QWidget):
     def _label(self, d):
         i, f = d["info"], d.get("feat", {})
         t = i["manual"] or (f"machine: {i['machine']}" if i["machine"] else "no label")
-        extra = f" · span {f['field_span_um']:.0f} µm · ChAT median {f['median']:.2f}" if "median" in f else ""
+        pk = "" if "peak" not in f else (f" · peaks {f['peak']:.2f} / {f['peak2']:.2f}" if "peak2" in f else f" · peak {f['peak']:.2f}")
+        extra = f" · span {f['field_span_um']:.0f} µm{pk}" if "field_span_um" in f else pk
         return f"{i['root_id']} · {i['cls']} · {t}{extra}"
 
     def _redraw(self):
@@ -247,7 +250,8 @@ class CellTab(QtWidgets.QWidget):
             if "field_span_um" in f:
                 rows.append(("field span / diameter", f"{f['field_span_um']:.0f} µm / {f.get('field_diam_um', np.nan):.0f} µm"))
             if "median" in f:
-                rows.append(("ChAT depth", f"median {f['median']:.2f} · peak {f['peak']:.2f} · 10–90% {f['q10']:.2f}–{f['q90']:.2f}"))
+                pk = f"peaks {f['peak']:.2f} and {f['peak2']:.2f} (bistratified)" if "peak2" in f else f"peak {f['peak']:.2f}"
+                rows.append(("ChAT depth (arbor)", f"{pk} · median {f['median']:.2f} · 10–90% {f['q10']:.2f}–{f['q90']:.2f}"))
             rows.append(("inside ChAT coverage", f"{f.get('covered', np.nan):.0%} of IPL membrane"))
         self.info.setHtml("<table cellspacing=4>" + "".join(f"<tr><td style='color:#7f8db3'>{a}</td><td>{b}</td></tr>" for a, b in rows) + "</table>")
         self.viewer.focus(f"c:{rid}")
@@ -284,9 +288,16 @@ class CellTab(QtWidgets.QWidget):
         for rid, d in self.cells.items():
             prof = d.get("feat", {}).get("profile")
             if isinstance(prof, np.ndarray):
-                ax.plot(prof / s.bin, centres, color=d["color"], lw=2, label=self._label(d)[:60]); n += 1
+                ax.plot(prof / s.bin, centres, color=d["color"], lw=2, label=self._label(d)[:95]); n += 1
         for y in (0, 1):
             ax.axhline(y, color="k", ls="--", lw=0.8)
+        lo, hi = s.arbor_range
+        ax.axhspan(s.ipl_range[0], lo, color="#cccccc", alpha=0.35, lw=0)
+        ax.axhspan(hi, s.ipl_range[1], color="#cccccc", alpha=0.35, lw=0)
+        ax.text(0.99, (hi + s.ipl_range[1]) / 2, "GCL side: somata, axons\n(not used for the depth numbers)", transform=ax.get_yaxis_transform(),
+                ha="right", va="center", fontsize=7, color="#555555")
+        ax.text(0.99, (s.ipl_range[0] + lo) / 2, "INL side (not used)", transform=ax.get_yaxis_transform(),
+                ha="right", va="center", fontsize=7, color="#555555")
         ax.set_ylim(s.ipl_range[1], s.ipl_range[0]); ax.set_xlabel("membrane density"); ax.set_ylabel("ChAT depth (0 = OFF, 1 = ON)")
         ax.set_title("Stratification" if n else "No profiles (ChAT surfaces off?)"); ax.legend(fontsize=7)
         PlotDialog(fig, "Stratification of opened cells", self).show()

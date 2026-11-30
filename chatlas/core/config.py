@@ -35,6 +35,8 @@ class Settings:
 
     # features
     ipl_range: tuple = (-1.2, 2.4)
+    arbor_range: tuple = (-0.95, 1.95)   # IPL proper: depth numbers ignore INL / GCL (somata, axons)
+    soma_exclude_um: float = 9.0         # and membrane within this distance of the soma (from the tables)
     bin: float = 0.1
     terminal_frac: float = 0.15
     min_terminal_pts: int = 200

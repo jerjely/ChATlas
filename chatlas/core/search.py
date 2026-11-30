@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 from scipy.spatial import ConvexHull
 
-from .chat import fit_frame_from_sacs, query_points_for_disc
+from .chat import arbor_mask, fit_frame_from_sacs, query_points_for_disc, second_peak
 
 
 # ---------------------------------------------------------------------------------------------
@@ -20,13 +20,20 @@ def wquantile(x, w, q):
     return float(np.interp(q * c[-1], c, x))
 
 
-def arbor_features(P_um, W, frame, s, band=None):
-    """Field span and area-weighted ChAT stratification of a point cloud (µm) with weights (membrane area)."""
+def arbor_features(P_um, W, frame, s, band=None, soma_um=None):
+    """Field span and area-weighted ChAT stratification of a point cloud (µm) with weights (membrane area).
+    The profile covers the whole depth range (soma and axon included, for the plots); the numbers
+    (span, median, quantiles, peaks, coverage) use the dendritic arbor only: the IPL proper, away from the soma."""
     uvw = frame.to_uvw(P_um)
     d, cov = frame.depth(uvw)
-    ipl = (d >= s.ipl_range[0]) & (d <= s.ipl_range[1])
+    ipl_all = (d >= s.ipl_range[0]) & (d <= s.ipl_range[1])
+    soma_uvw = frame.to_uvw(np.asarray(soma_um, float)[None, :])[0] if soma_um is not None else None
+    arb_all = arbor_mask(d, uvw, s, soma_uvw)
+    ipl = arb_all & cov                 # depth numbers and field size only where the ChAT surfaces are fitted
     f = {"n_points": len(P_um), "n_ipl": int(ipl.sum())}
     W = np.asarray(W, float)
+    # coverage: of all membrane in the depth range (not just the arbor window, so uncovered parts can't hide)
+    f["covered"] = float(W[ipl_all & cov].sum() / max(W[ipl_all].sum(), 1e-9)) if ipl_all.any() else 0.0
     if ipl.sum() >= 3:
         uv = uvw[ipl, :2]
         try:
@@ -36,16 +43,22 @@ def arbor_features(P_um, W, frame, s, band=None):
             f.update(field_diam_um=float(2 * np.sqrt(hull.volume / np.pi)), field_span_um=float(dd.max()), hull=hv)
         except Exception:
             f.update(field_diam_um=0.0, field_span_um=float(np.ptp(uv, axis=0).max()))
-    m = ipl & cov
-    f["covered"] = float(W[m].sum() / max(W[ipl].sum(), 1e-9)) if ipl.any() else 0.0
+    m = ipl
     if m.sum() >= 3:
         dm, wm = d[m], W[m]
         f.update(median=wquantile(dm, wm, 0.5), q10=wquantile(dm, wm, 0.1), q90=wquantile(dm, wm, 0.9))
         edges = np.arange(s.ipl_range[0], s.ipl_range[1] + s.bin / 2, s.bin)
+        centres = edges[:-1] + s.bin / 2
         h, _ = np.histogram(dm, bins=edges, weights=wm)
         sm = np.convolve(h, [1, 2, 1], mode="same")
-        f["peak"] = float(edges[np.argmax(sm)] + s.bin / 2)
-        f["profile"] = h / max(h.sum(), 1e-9)
+        ip = int(np.argmax(sm))
+        f["peak"] = float(centres[ip])
+        p2 = second_peak(sm, centres, ip)
+        if p2 is not None:
+            f["peak2"] = p2
+        mall = ipl_all & cov
+        hall, _ = np.histogram(d[mall], bins=edges, weights=W[mall])
+        f["profile"] = hall / max(hall.sum(), 1e-9)
         if band is not None:
             inb = (dm >= band[0]) & (dm <= band[1])
             f["frac_in_band"] = float(wm[inb].sum() / wm.sum())

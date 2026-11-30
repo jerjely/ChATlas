@@ -13,6 +13,11 @@ APP_NAME = "ChATlas"
 
 def log(msg):
     print(f"[ChATlas post-install] {msg}", flush=True)
+    try:                                         # keep a log next to the installation for troubleshooting
+        with open(os.path.join(PREFIX, "post_install.log"), "a", encoding="utf-8") as f:
+            f.write(msg + "\n")
+    except OSError:
+        pass
 
 
 def install_wheels():
@@ -29,6 +34,8 @@ def install_wheels():
                            "--no-warn-script-location", "--disable-pip-version-check", *wheels])
     shutil.rmtree(wh, ignore_errors=True)
     os.remove(zf)
+    import importlib
+    importlib.invalidate_caches()                # make the just-installed packages importable in this process
 
 
 def asset(name):
@@ -38,7 +45,11 @@ def asset(name):
 
 # ------------------------------------------------------------------ Windows
 def _ps(cmd):
-    subprocess.call(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd])
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or r.stderr.strip():
+        log(f"PowerShell exit {r.returncode}: {r.stderr.strip()[:500]}")
+    return r
 
 
 def windows(remove=False):
@@ -54,14 +65,21 @@ def windows(remove=False):
     _ps("$w = New-Object -ComObject WScript.Shell; "
         "foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) { "
         "$s = $w.CreateShortcut((Join-Path $d 'ChATlas.lnk')); "
-        f"$s.TargetPath = '{pyw}'; $s.Arguments = '-m chatlas'; $s.IconLocation = '{ico}'; "
+        f"$s.TargetPath = '{pyw}'; $s.Arguments = '-s -m chatlas'; $s.IconLocation = '{ico}'; "
         f"$s.WorkingDirectory = '{data}'; $s.Description = 'ChATlas - retina connectome explorer'; $s.Save() }}")
-    log("shortcuts created (desktop and Start menu)")
+    r = _ps("foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) "
+            "{ $p = Join-Path $d 'ChATlas.lnk'; if (Test-Path $p) { 'ok ' + $p } else { 'MISSING ' + $p } }")
+    for line in (r.stdout or "").splitlines():
+        log(f"shortcut {line.strip()}")
+    if "MISSING" in (r.stdout or ""):
+        log(f"some shortcuts could not be written; start ChATlas with: \"{pyw}\" -s -m chatlas")
+    else:
+        log("shortcuts created (desktop and Start menu)")
     # the old script installer also left %USERPROFILE%\ChATlas\ChATlas.bat pointing at its conda env: point it here
     bat = os.path.join(data, "ChATlas.bat")
     if os.path.exists(bat):
         with open(bat, "w") as f:
-            f.write(f'@echo off\r\nstart "" "{pyw}" -m chatlas\r\n')
+            f.write(f'@echo off\r\nstart "" "{pyw}" -s -m chatlas\r\n')
         log(f"updated {bat}")
 
 
@@ -100,7 +118,7 @@ def mac(remove=False):
     shutil.copy(asset("chatlas.icns"), os.path.join(app, "Contents", "Resources", "chatlas.icns"))
     exe = os.path.join(app, "Contents", "MacOS", "ChATlas")
     with open(exe, "w") as f:
-        f.write(f'#!/bin/bash\ncd "{data}"\nexec "{os.path.join(PREFIX, "bin", "python")}" -m chatlas\n')
+        f.write(f'#!/bin/bash\ncd "{data}"\nexec "{os.path.join(PREFIX, "bin", "python")}" -s -m chatlas\n')
     os.chmod(exe, 0o755)
     with open(os.path.join(app, "Contents", "Info.plist"), "w") as f:
         f.write(f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -143,7 +161,7 @@ def linux(remove=False):
     os.makedirs(d, exist_ok=True)
     with open(f, "w") as fh:
         fh.write(f"[Desktop Entry]\nType=Application\nName=ChATlas\nComment=Retina connectome explorer\n"
-                 f"Exec={os.path.join(PREFIX, 'bin', 'python')} -m chatlas\nIcon={asset('logo_256.png')}\nTerminal=false\n"
+                 f"Exec={os.path.join(PREFIX, 'bin', 'python')} -s -m chatlas\nIcon={asset('logo_256.png')}\nTerminal=false\n"
                  f"Categories=Science;\n")
     log(f"created {f}")
 
@@ -155,7 +173,8 @@ def main():
     try:
         {"win32": windows, "darwin": mac}.get(sys.platform, linux)(remove=remove)
     except Exception as e:                       # never fail the installation because of a shortcut
-        log(f"shortcut step skipped: {e}")
+        import traceback
+        log(f"shortcut step skipped: {e!r}\n{traceback.format_exc()}")
 
 
 if __name__ == "__main__":
