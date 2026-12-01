@@ -9,6 +9,7 @@ from qtpy import QtCore, QtWidgets
 from ..core.celltypes import cells_of_type, context_cells, type_catalog
 from ..core.chat import features, fit_frame_from_sacs, profile_bins, qc_flags, query_points_for_disc
 from .common import CLASS_COLORS, PALETTE, PlotDialog, hrow, make_table, ngl_open, run_in_thread
+from .colors import STORE
 from .plots import strat_figure
 from .viewer import Viewer3D
 
@@ -238,14 +239,14 @@ class CellTypeTab(QtWidgets.QWidget):
         for k, (rid, vv, ff) in enumerate(out):
             r = info.loc[rid]
             lab = f"{self.cur_type} · {rid} · {r.label_source} · {r.dist_um:.0f} µm from centre"
-            v.add_mesh(f"c:{rid}", T(vv), ff, PALETTE[k % len(PALETTE)], group="cells", label=lab)
+            v.add_mesh(f"c:{rid}", T(vv), ff, STORE.cycle(k), group="cells", label=lab)
         vox_nm = np.asarray(s.voxel_nm, float)
         if frame is not None:
             c_um = np.array([self.center[0], self.center[1], 0]) * vox_nm / 1000
             cu = frame.to_uvw(c_um[None, :])[0]
             grid = frame.surface_grid(cu[0] - self.radius, cu[0] + self.radius, cu[1] - self.radius, cu[1] + self.radius, n=120)
-            v.add_surface("OFF", *grid["OFF"], color="#b5179e", group="surfaces", label="OFF ChAT band", opacity=0.25)
-            v.add_surface("ON", *grid["ON"], color="#3a86ff", group="surfaces", label="ON ChAT band", opacity=0.25)
+            v.add_surface("OFF", *grid["OFF"], color=STORE.get("off_surface"), group="surfaces", label="OFF ChAT band", opacity=0.25)
+            v.add_surface("ON", *grid["ON"], color=STORE.get("on_surface"), group="surfaces", label="ON ChAT band", opacity=0.25)
         if ctxcells is not None and len(ctxcells):
             pts = T(ctxcells[["x", "y", "z"]].to_numpy(float) * vox_nm / 1000)
             for cls, sub_idx in ctxcells.groupby(ctxcells.cls.fillna("unclassified")).indices.items():
@@ -261,7 +262,7 @@ class CellTypeTab(QtWidgets.QWidget):
         self.log(f"showing {len(out)} {self.cur_type} cells within {self.radius:.0f} µm")
 
     def open_ngl(self):
-        segs = {int(r): PALETTE[k % len(PALETTE)] for k, r in enumerate(self.cells.root_id)}
+        segs = {int(r): STORE.cycle(k) for k, r in enumerate(self.cells.root_id)}
         som = self.cells[["x", "y", "z"]].dropna().to_numpy(float)
         layers = [dict(name=f"{self.cur_type} somata", color="#ffffff", points=som,
                        descriptions=[str(r) for r in self.cells.dropna(subset=["x"]).root_id])] if len(som) else []

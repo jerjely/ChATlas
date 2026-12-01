@@ -9,6 +9,7 @@ from qtpy import QtCore, QtGui, QtWidgets
 from ..core.chat import fit_frame_from_sacs, query_points_for_disc
 from ..core.search import arbor_features, mesh_points
 from .common import PALETTE, PlotDialog, hrow, ngl_open, run_in_thread
+from .colors import STORE
 from .viewer import Viewer3D
 
 
@@ -70,6 +71,9 @@ class CellTab(QtWidgets.QWidget):
         self.btn_open.clicked.connect(self.open_cells)
         self.btn_cancel.clicked.connect(lambda: getattr(self, "worker", None) and self.worker.cancel())
         self.lst.itemChanged.connect(self._toggle)
+        self.lst.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.lst.customContextMenuRequested.connect(self._cell_menu)
+        self.lst.setToolTip("Tick to show; right-click a cell to change its colour")
         self.lst.currentItemChanged.connect(lambda cur, prev: self._show_info(cur))
         b_rm.clicked.connect(self._remove)
         b_clear.clicked.connect(self._clear)
@@ -165,7 +169,7 @@ class CellTab(QtWidgets.QWidget):
         self.prog.setMaximum(1); self.prog.setValue(1); self.prog_lbl.setText(f"{len(out)} cell(s) ready")
         self.frame = frame
         for rid, d in out.items():
-            d.setdefault("color", PALETTE[len(self.cells) % len(PALETTE)] if rid not in self.cells else self.cells[rid]["color"])
+            d.setdefault("color", STORE.cycle(len(self.cells)) if rid not in self.cells else self.cells[rid]["color"])
             self.cells[rid] = d
         self._redraw()
         self._fill_list(select=list(out)[-1] if out else None)
@@ -193,9 +197,32 @@ class CellTab(QtWidgets.QWidget):
             A = np.vstack(allv)
             pad = 20
             grid = self.frame.surface_grid(A[:, 0].min() - pad, A[:, 0].max() + pad, A[:, 1].min() - pad, A[:, 1].max() + pad, n=140)
-            v.add_surface("OFF", *grid["OFF"], color="#b5179e", group="surfaces", label="OFF ChAT band", opacity=0.22)
-            v.add_surface("ON", *grid["ON"], color="#3a86ff", group="surfaces", label="ON ChAT band", opacity=0.22)
+            v.add_surface("OFF", *grid["OFF"], color=STORE.get("off_surface"), group="surfaces", label="OFF ChAT band", opacity=0.22)
+            v.add_surface("ON", *grid["ON"], color=STORE.get("on_surface"), group="surfaces", label="ON ChAT band", opacity=0.22)
         v.reset_view()
+
+    def _cell_menu(self, pos):
+        it = self.lst.itemAt(pos)
+        if it is None:
+            return
+        rid = it.data(QtCore.Qt.UserRole)
+        d = self.cells.get(rid)
+        if d is None:
+            return
+        menu = QtWidgets.QMenu(self)
+        a_pick = menu.addAction("Change colour…")
+        if menu.exec(self.lst.viewport().mapToGlobal(pos)) is not a_pick:
+            return
+        c = QtWidgets.QColorDialog.getColor(QtGui.QColor(d["color"]), self, f"Colour of {rid}")
+        if c.isValid():
+            d["color"] = c.name()
+            self.viewer.set_color(f"c:{rid}", d["color"])
+            it.setForeground(QtGui.QBrush(QtGui.QColor(d["color"])))
+
+    def recolor_all(self):
+        for key, name in (("OFF", "off_surface"), ("ON", "on_surface")):
+            self.viewer.set_color(key, STORE.get(name), render=False)
+        self.viewer.render()
 
     def _fill_list(self, select=None):
         self.lst.blockSignals(True)

@@ -84,12 +84,14 @@ class MainWindow(QtWidgets.QMainWindow):
         tabs.addTab(self.search, "  Stratification search  ")
         tabs.addTab(self.cellview, "  Cell viewer  ")
         tabs.addTab(self.settings_tab, "  Settings  ")
+        self.settings_tab.colors_changed.connect(self._recolor)
         split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         split.addWidget(tabs)
         split.addWidget(self.logbox)
         split.setSizes([820, 120])
         V.addWidget(split)
         self.setCentralWidget(central)
+
         self.log(f"{__app_name__} {__version__} — data folder: {os.path.dirname(self.ctx.settings.mesh_cache)}")
         self.log(f"mesh cache: {self.ctx.settings.mesh_cache}")
 
@@ -111,6 +113,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.logbox.appendPlainText(str(msg))
         self.logbox.verticalScrollBar().setValue(self.logbox.verticalScrollBar().maximum())
 
+
+
+    def _recolor(self):
+        """Colours changed in Settings: update the open 3D views (graphs use the new colours when next drawn)."""
+        for tab in (self.partners, self.cellview):
+            try:
+                tab.recolor_all()
+            except Exception as e:  # never let a colour change break the app
+                self.log(f"recolour: {e}")
 
 def _install_crash_log():
     """Python errors and native crashes are written to ~/ChATlas/chatlas.log."""

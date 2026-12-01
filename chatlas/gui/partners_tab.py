@@ -3,11 +3,12 @@ import os
 
 import numpy as np
 import pandas as pd
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 
 from ..core.chat import profile_bins
 from ..core.partners import distances_from, parse_state, run_partner_pipeline
-from .common import CLASS_COLORS, class_group, CLASS_GROUPS, ClassTypePicker, hrow, make_table, ngl_open, PlotDialog, run_in_thread, type_colors
+from .common import CLASS_COLORS, TableFilter, class_group, CLASS_GROUPS, ClassTypePicker, hrow, make_table, ngl_open, PlotDialog, run_in_thread, type_colors
+from .colors import STORE
 from .plots import depth_figure, distance_figure, path_vs_straight_figure, polar_figure
 from .viewer import Viewer3D
 
@@ -118,7 +119,13 @@ class PartnersTab(QtWidgets.QWidget):
         self.viewer = Viewer3D()
         right.addWidget(self.viewer)
         self.table, self.model = make_table()
-        right.addWidget(self.table)
+        self.model.check_col = "3D"
+        self.tfilter = TableFilter(self.model, "class", "best_type")
+        self.hidden = set()                      # partner cells unticked in the table's 3D column
+        self.model.checkToggled.connect(self._row_visible)
+        box = QtWidgets.QWidget(); vb = QtWidgets.QVBoxLayout(box); vb.setContentsMargins(0, 0, 0, 0)
+        vb.addWidget(self.tfilter); vb.addWidget(self.table)
+        right.addWidget(box)
         right.setSizes([650, 250])
         split.addWidget(right)
         split.setSizes([340, 1100])
@@ -136,6 +143,9 @@ class PartnersTab(QtWidgets.QWidget):
         self.btn_meshes.clicked.connect(self.load_partner_meshes)
         self.btn_ngl.clicked.connect(self.open_ngl)
         self.btn_spatial.clicked.connect(self.show_spatial)
+        self.types.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.types.customContextMenuRequested.connect(self._type_menu)
+        self.types.setToolTip("Tick to show; right-click a type to change its colour")
         self.btn_mix.clicked.connect(self.show_mixing)
         self.btn_schema.clicked.connect(self.show_schematic)
         self.chk_hover.toggled.connect(lambda v: setattr(self.viewer, "hover_enabled", v))
@@ -213,7 +223,11 @@ class PartnersTab(QtWidgets.QWidget):
             self.types.addItem(it)
         self.types.blockSignals(False)
         cols = ["root_id", "best_type", "class", "source", "n_annotations", "label", "auto_type", "predicted", "p", "median", "term_diam_um", "qc"]
-        self.model.set(P[[c for c in cols if c in P]])
+        T = P[[c for c in cols if c in P]].copy()
+        T.insert(0, "3D", True)
+        self.hidden = set()
+        self.model.set(T)
+        self.tfilter.refresh()
         self.draw_scene()
         mix = [(t, r.cls, r.cells) for t, r in cnt.iterrows() if t not in ("unknown", "no partner")]
         mix_types = [m[0] for m in mix]
@@ -237,11 +251,11 @@ class PartnersTab(QtWidgets.QWidget):
         uvw = R.syn_uvw
         pad = 25
         grid = R.frame.surface_grid(uvw[:, 0].min() - pad, uvw[:, 0].max() + pad, uvw[:, 1].min() - pad, uvw[:, 1].max() + pad, n=140)
-        v.add_surface("OFF", *grid["OFF"], color="#b5179e", group="surfaces", label="OFF ChAT band", opacity=0.25)
-        v.add_surface("ON", *grid["ON"], color="#3a86ff", group="surfaces", label="ON ChAT band", opacity=0.25)
+        v.add_surface("OFF", *grid["OFF"], color=STORE.get("off_surface"), group="surfaces", label="OFF ChAT band", opacity=0.25)
+        v.add_surface("ON", *grid["ON"], color=STORE.get("on_surface"), group="surfaces", label="ON ChAT band", opacity=0.25)
         if self.ctx.meshes.has(R.target):
             tv, tf = self.ctx.meshes.simplified(R.target, s.faces_target)
-            v.add_mesh("target", R.frame.to_uvw(tv), tf, "#00c864", group="target", label=f"target cell {R.target}", opacity=0.55)
+            v.add_mesh("target", R.frame.to_uvw(tv), tf, STORE.get("target"), group="target", label=f"target cell {R.target}", opacity=0.55)
         a = R.ann[R.ann.partner != 0]
         for t in self.type_order:
             m = (a.best_type == t).to_numpy()
@@ -260,6 +274,56 @@ class PartnersTab(QtWidgets.QWidget):
             if it.checkState() == QtCore.Qt.Checked:
                 out.append(it.data(QtCore.Qt.UserRole))
         return out
+
+    def _row_visible(self, rid, on):
+        """The table's 3D tick box: show or hide that partner cell's mesh (if loaded)."""
+        rid = int(rid)
+        (self.hidden.discard if on else self.hidden.add)(rid)
+        t = self.R.partners.set_index("root_id").best_type.get(rid) if self.R is not None else None
+        type_on = t in set(self._checked_types()) if t is not None else True
+        self.viewer.set_visible(f"p:{rid}", on and type_on)
+        self.viewer.render()
+
+    def _type_menu(self, pos):
+        it = self.types.itemAt(pos)
+        if it is None:
+            return
+        t = it.data(QtCore.Qt.UserRole)
+        menu = QtWidgets.QMenu(self)
+        a_pick = menu.addAction(f"Change colour of {t}…")
+        a_reset = menu.addAction("Back to the automatic colour")
+        a_reset.setEnabled(t in STORE.user)
+        act = menu.exec(self.types.viewport().mapToGlobal(pos))
+        if act is a_pick:
+            c = QtWidgets.QColorDialog.getColor(QtGui.QColor(self.colors.get(t, "#cccccc")), self, f"Colour of {t}")
+            if not c.isValid():
+                return
+            STORE.set_type(t, c.name())
+        elif act is a_reset:
+            STORE.reset_type(t)
+        else:
+            return
+        self.recolor_type(t)
+
+    def recolor_type(self, t):
+        """Apply a type's (new) colour to the list, the 3D view and the A/B pickers; graphs use it when next drawn."""
+        col = STORE.type_color(t)
+        self.colors[t] = col
+        for i in range(self.types.count()):
+            it = self.types.item(i)
+            if it.data(QtCore.Qt.UserRole) == t:
+                it.setForeground(QtGui_color(col))
+        self.viewer.set_group_color(f"mesh:{t}", col)
+        self.viewer.set_group_color(f"ann:{t}", col)
+
+    def recolor_all(self):
+        if not getattr(self, "R", None):
+            return
+        for t in list(self.colors):
+            self.recolor_type(t)
+        for key, name in (("OFF", "off_surface"), ("ON", "on_surface"), ("target", "target")):
+            self.viewer.set_color(key, STORE.get(name), render=False)
+        self.viewer.render()
 
     def _toggle_group(self, g):
         """Tick all types of a class (BC / AC / RGC / other); if they are all ticked already, untick them."""
@@ -292,6 +356,9 @@ class PartnersTab(QtWidgets.QWidget):
             on = t in checked
             self.viewer.set_group_visible(f"ann:{t}", on and self.chk_points.isChecked())
             self.viewer.set_group_visible(f"mesh:{t}", on)
+        for rid in self.hidden:                  # cells unticked in the table stay hidden
+            self.viewer.set_visible(f"p:{rid}", False)
+        self.viewer.render()
 
     def load_partner_meshes(self):
         types = [t for t in self._checked_types() if t not in self.loaded_partner_types]
@@ -333,7 +400,7 @@ class PartnersTab(QtWidgets.QWidget):
     def open_ngl(self):
         types = self._checked_types()
         P = self.R.partners[self.R.partners.best_type.isin(types)]
-        segs = {self.R.target: "#00c864"}
+        segs = {self.R.target: STORE.get("target")}
         segs.update({int(r.root_id): self.colors.get(r.best_type, "#cccccc") for r in P.itertuples()})
         a = self.R.ann[(self.R.ann.partner != 0) & self.R.ann.best_type.isin(types)]
         layers = []

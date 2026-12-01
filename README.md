@@ -88,7 +88,7 @@ Every tab has an **Open in Neuroglancer** button. It builds a Neuroglancer state
 Installers are built automatically by GitHub Actions (`.github/workflows/build-installers.yml`) from one conda-forge environment (package list in `installer/construct.yaml`): macOS `.pkg` files with conda **constructor**; the Windows `.exe` with **conda-pack** + **Inno Setup** (`installer/chatlas.iss`), which upgrades in place. The Windows build is test-installed twice (fresh install, then an upgrade over it) before it is published.
 
 1. Set the new version in `chatlas/__init__.py` and `pyproject.toml`.
-2. Commit, then tag and push: `git tag v1.7.7 && git push origin v1.7.7` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
+2. Commit, then tag and push: `git tag v1.7.8 && git push origin v1.7.8` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
 3. About 20–30 minutes later the release appears under **Releases** with the three installers attached.
 
 The workflow can also be started by hand from the **Actions** tab (installers are then kept as workflow artifacts for one day).

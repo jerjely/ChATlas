@@ -1,5 +1,7 @@
 """Matplotlib figures used by the dialogs."""
 import numpy as np
+
+from .colors import STORE
 import pandas as pd
 import matplotlib
 matplotlib.use("QtAgg")
@@ -18,7 +20,7 @@ def depth_figure(R, colors, types, s, edges_centres):
     tf = R.target_features
     if tf:
         prof = np.array([tf[k] for k in tf if k.startswith("p") and k[1] in "+-"])
-        ax1.fill_betweenx(centres, 0, prof / s.bin, color="#00c864", alpha=0.4, step="mid", label="target cell membrane")
+        ax1.fill_betweenx(centres, 0, prof / s.bin, color=STORE.get("target"), alpha=0.4, step="mid", label="target cell membrane")
     a = R.ann[(R.ann.partner != 0) & R.ann.syn_covered]
     h, _ = np.histogram(a.syn_depth, bins=edges)
     ax1.plot(h / max(h.sum(), 1) / s.bin, centres, color="k", lw=2, drawstyle="steps-mid", label=f"annotations (n={len(a)})")
@@ -491,7 +493,7 @@ def network_schematic_figure(R, colors, types, s, title=None, target_name="targe
         row = R.labels[R.labels.root_id == R.target]
         if len(row):
             t_cls = str(row.cls.iloc[0])
-    tcol = "#00a050"
+    tcol = STORE.get("target")
     layers, (pc, pp) = stratification_layers(tf, s)
     if not layers:                                   # no profile: fall back to the synapse depths
         t_med = float(R.ann.syn_depth.median()) if len(R.ann) else 0.5

@@ -121,6 +121,18 @@ class Viewer3D(QtWidgets.QWidget):
         if key in self.items:
             self.items[key]["actor"].GetProperty().SetOpacity(opacity)
 
+    def set_color(self, key, color, render=True):
+        if key in self.items:
+            c = QtGui.QColor(color)
+            self.items[key]["actor"].GetProperty().SetColor(c.redF(), c.greenF(), c.blueF())
+            if render:
+                self.plotter.render()
+
+    def set_group_color(self, group, color):
+        for k in self.groups.get(group, []):
+            self.set_color(k, color, render=False)
+        self.plotter.render()
+
     def highlight(self, key, color="#ffffff"):
         if key not in self.items:
             return

@@ -1,6 +1,6 @@
 # Builds self-contained ChATlas installers on GitHub's machines and attaches them to a release.
 #   Windows .exe (x86_64, Inno Setup: upgrades in place), macOS .pkg (Apple silicon) and macOS .pkg (Intel).
-# Trigger: push a version tag, e.g.  git tag v1.7.7 && git push origin v1.7.7
+# Trigger: push a version tag, e.g.  git tag v1.7.8 && git push origin v1.7.8
 # (the tag must match __version__ in chatlas/__init__.py). Can also be run by hand from the Actions tab
 # (then the installers are only kept as workflow artifacts, no release is made).
 name: Build installers

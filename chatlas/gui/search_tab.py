@@ -8,7 +8,8 @@ from qtpy import QtCore, QtWidgets
 
 from ..core.celltypes import type_catalog
 from ..core.search import run_search
-from .common import PALETTE, ClassTypePicker, PlotDialog, hrow, make_table, ngl_open, run_in_thread
+from .common import PALETTE, ClassTypePicker, TableFilter, PlotDialog, hrow, make_table, ngl_open, run_in_thread
+from .colors import STORE
 from .viewer import Viewer3D
 
 DEFAULT_CLASSES = ["AC", "not in tables", "unclassified"]
@@ -100,7 +101,13 @@ class SearchTab(QtWidgets.QWidget):
         self.viewer = Viewer3D()
         right.addWidget(self.viewer)
         self.table, self.model = make_table()
-        right.addWidget(self.table)
+        self.model.check_col = "3D"
+        self.tfilter = TableFilter(self.model, "cls", "any_type")
+        self.hidden = set()                      # cells unticked in the table's 3D column
+        self.model.checkToggled.connect(self._row_visible)
+        box = QtWidgets.QWidget(); vb = QtWidgets.QVBoxLayout(box); vb.setContentsMargins(0, 0, 0, 0)
+        vb.addWidget(self.tfilter); vb.addWidget(self.table)
+        right.addWidget(box)
         right.setSizes([600, 300])
         split.addWidget(right)
         split.setSizes([370, 1100])
@@ -185,6 +192,7 @@ class SearchTab(QtWidgets.QWidget):
     def _done(self, R):
         self.fill_types()                        # the search loaded the tables: offer all types from now on
         self.R = R
+        self.hidden = set()
         self.btn_go.setEnabled(True); self.btn_cancel.setEnabled(False)
         self.prog.setMaximum(1); self.prog.setValue(1)
         T = R.table
@@ -205,7 +213,10 @@ class SearchTab(QtWidgets.QWidget):
             T = T[T.hit]
         cols = ["root_id", "hit", "cls", "any_type", "field_span_um", "frac_in_band", "median", "peak", "q10", "q90",
                 "covered", "n_points", "square_hits"]
-        self.model.set(T[[c for c in cols if c in T]].round(3))
+        T = T[[c for c in cols if c in T]].round(3).copy()
+        T.insert(0, "3D", ~T.root_id.isin(self.hidden))
+        self.model.set(T)
+        self.tfilter.refresh()
 
     # ------------------------------------------------------------------ views
     def _draw_context(self):
@@ -215,8 +226,8 @@ class SearchTab(QtWidgets.QWidget):
         c = sq[:4].mean(axis=0)
         span = max(self.sp_span.value(), 150)
         grid = R.frame.surface_grid(c[0] - span, c[0] + span, c[1] - span, c[1] + span, n=120)
-        v.add_surface("OFF", *grid["OFF"], color="#b5179e", group="surfaces", label="OFF ChAT band", opacity=0.22)
-        v.add_surface("ON", *grid["ON"], color="#3a86ff", group="surfaces", label="ON ChAT band", opacity=0.22)
+        v.add_surface("OFF", *grid["OFF"], color=STORE.get("off_surface"), group="surfaces", label="OFF ChAT band", opacity=0.22)
+        v.add_surface("ON", *grid["ON"], color=STORE.get("on_surface"), group="surfaces", label="ON ChAT band", opacity=0.22)
         for name, dd, col in (("layer top", R.band[0], "#ffd166"), ("layer bottom", R.band[1], "#ffd166")):
             off, on = R.frame.surf_off(sq[:, 0], sq[:, 1]), R.frame.surf_on(sq[:, 0], sq[:, 1])
             v.add_lines(name, np.column_stack([sq, off + dd * (on - off)]), col, group="square", width=4)
@@ -252,14 +263,23 @@ class SearchTab(QtWidgets.QWidget):
             r = info.loc[rid]
             lab = (f"{rid} · {r.cls} {'' if pd.isna(r.any_type) else r.any_type} · span {r.field_span_um:.0f} µm · "
                    f"{r.frac_in_band:.0%} in layer")
-            self.viewer.add_mesh(f"h:{rid}", self.R.frame.to_uvw(vv), ff, PALETTE[k % len(PALETTE)], group="hits", label=lab)
+            self.viewer.add_mesh(f"h:{rid}", self.R.frame.to_uvw(vv), ff, STORE.cycle(k), group="hits", label=lab)
+            if rid in self.hidden:
+                self.viewer.set_visible(f"h:{rid}", False)
         self.viewer.reset_view()
         self.log(f"showing {len(out)} hits in 3D")
+
+    def _row_visible(self, rid, on):
+        """The table's 3D tick box: show or hide that cell (once 'Show hits in 3D' has loaded it)."""
+        rid = int(rid)
+        (self.hidden.discard if on else self.hidden.add)(rid)
+        self.viewer.set_visible(f"h:{rid}", on)
+        self.viewer.render()
 
     def open_ngl(self):
         T = self.R.table
         H = T[T.hit] if T.hit.any() else T.head(20)
-        segs = {int(r): PALETTE[k % len(PALETTE)] for k, r in enumerate(H.root_id)}
+        segs = {int(r): STORE.cycle(k) for k, r in enumerate(H.root_id)}
         cx, cy = self.R.params["center_vox"]
         sq = self.R.square_uv
         vox = np.asarray(self.ctx.settings.voxel_nm, float)
@@ -286,7 +306,7 @@ class SearchTab(QtWidgets.QWidget):
         ax.axhspan(R.band[0], R.band[1], color="#ffd166", alpha=0.35, label="target layer")
         for k, (_, r) in enumerate(T.head(20).iterrows()):
             if isinstance(r.get("profile"), np.ndarray):
-                ax.plot(r.profile / s.bin, centres, color=PALETTE[k % len(PALETTE)], lw=1.5, label=str(r.root_id))
+                ax.plot(r.profile / s.bin, centres, color=STORE.cycle(k), lw=1.5, label=str(r.root_id))
         for y in (0, 1):
             ax.axhline(y, color="k", ls="--", lw=0.8)
         ax.set_ylim(s.ipl_range[1], s.ipl_range[0]); ax.set_xlabel("membrane density"); ax.set_ylabel("ChAT depth (0 = OFF, 1 = ON)")

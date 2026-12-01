@@ -13,7 +13,9 @@ CLASS_COLORS = {"BC": "#ff9f1c", "BC (predicted)": "#ffd166", "AC": "#4cc9f0", "
 
 
 def type_colors(types):
-    return {t: PALETTE[i % len(PALETTE)] for i, t in enumerate(types)}
+    """Colour per type: picked by the user, or assigned once and kept (same colour everywhere)."""
+    from .colors import STORE
+    return STORE.type_colors(types)
 
 
 class Worker(QtCore.QObject):
@@ -99,17 +101,45 @@ def run_in_thread(owner, fn, on_done, on_fail=None, on_progress=None, on_log=Non
 
 
 class PandasModel(QtCore.QAbstractTableModel):
+    """A DataFrame as a table. Optional: a filter (rows hidden, data kept) and a tick-box column (e.g. '3D')
+    whose changes are reported with checkToggled(key, on), key = the row's value in key_col."""
+    checkToggled = QtCore.Signal(object, bool)
+
     def __init__(self, df=None):
         super().__init__()
-        self._df = df if df is not None else pd.DataFrame()
+        self._full = df if df is not None else pd.DataFrame()
+        self._df = self._full
+        self._rows = np.arange(len(self._full))
+        self._filter = None
+        self.check_col = None
+        self.key_col = "root_id"
 
     def set(self, df):
         self.beginResetModel()
-        self._df = df.reset_index(drop=True)
+        self._full = df.reset_index(drop=True)
+        self._apply()
+        self.endResetModel()
+
+    def _apply(self):
+        if self._filter is not None and len(self._full):
+            m = np.asarray(self._filter(self._full), bool)
+            self._rows = np.flatnonzero(m)
+        else:
+            self._rows = np.arange(len(self._full))
+        self._df = self._full.iloc[self._rows].reset_index(drop=True)
+
+    def set_filter(self, fn):
+        """fn(full_df) -> boolean mask of the rows to list, or None for all rows."""
+        self.beginResetModel()
+        self._filter = fn
+        self._apply()
         self.endResetModel()
 
     def df(self):
         return self._df
+
+    def full(self):
+        return self._full
 
     def rowCount(self, parent=QtCore.QModelIndex()):
         return len(self._df)
@@ -117,10 +147,25 @@ class PandasModel(QtCore.QAbstractTableModel):
     def columnCount(self, parent=QtCore.QModelIndex()):
         return self._df.shape[1]
 
+    def _is_check(self, index):
+        return self.check_col is not None and self._df.columns[index.column()] == self.check_col
+
+    def flags(self, index):
+        f = super().flags(index)
+        if index.isValid() and self._is_check(index):
+            f |= QtCore.Qt.ItemIsUserCheckable
+        return f
+
     def data(self, index, role=QtCore.Qt.DisplayRole):
         if not index.isValid():
             return None
         v = self._df.iat[index.row(), index.column()]
+        if self._is_check(index):
+            if role == QtCore.Qt.CheckStateRole:
+                return QtCore.Qt.Checked if bool(v) else QtCore.Qt.Unchecked
+            if role == QtCore.Qt.ToolTipRole:
+                return "tick: show this cell in 3D"
+            return None
         if role == QtCore.Qt.DisplayRole:
             if isinstance(v, (float, np.floating)):
                 return "" if np.isnan(v) else f"{v:.3g}" if abs(v) < 1e5 else f"{v:.0f}"
@@ -130,6 +175,33 @@ class PandasModel(QtCore.QAbstractTableModel):
         if role == QtCore.Qt.UserRole:
             return v
         return None
+
+    def setData(self, index, value, role=QtCore.Qt.EditRole):
+        if not (index.isValid() and self._is_check(index) and role == QtCore.Qt.CheckStateRole):
+            return False
+        on = (value == QtCore.Qt.Checked) or (value == 2) or (getattr(value, "value", None) == 2)
+        self._set_checked(index.row(), on)
+        self.dataChanged.emit(index, index, [QtCore.Qt.CheckStateRole])
+        return True
+
+    def _set_checked(self, view_row, on):
+        j = int(self._rows[view_row])
+        c = self._full.columns.get_loc(self.check_col)
+        self._full.iat[j, c] = bool(on)
+        self._df.iat[view_row, self._df.columns.get_loc(self.check_col)] = bool(on)
+        key = self._full.iat[j, self._full.columns.get_loc(self.key_col)] if self.key_col in self._full else j
+        self.checkToggled.emit(key, bool(on))
+
+    def set_checked_listed(self, on):
+        """Tick / untick every row currently listed (after filtering)."""
+        if self.check_col is None:
+            return
+        for r in range(len(self._df)):
+            if bool(self._df.iat[r, self._df.columns.get_loc(self.check_col)]) != bool(on):
+                self._set_checked(r, on)
+        if len(self._df):
+            col = self._df.columns.get_loc(self.check_col)
+            self.dataChanged.emit(self.index(0, col), self.index(len(self._df) - 1, col), [QtCore.Qt.CheckStateRole])
 
     def headerData(self, section, orientation, role=QtCore.Qt.DisplayRole):
         if role == QtCore.Qt.DisplayRole:
@@ -141,7 +213,8 @@ class PandasModel(QtCore.QAbstractTableModel):
             return
         col = self._df.columns[column]
         self.beginResetModel()
-        self._df = self._df.sort_values(col, ascending=order == QtCore.Qt.AscendingOrder, kind="mergesort").reset_index(drop=True)
+        self._full = self._full.sort_values(col, ascending=order == QtCore.Qt.AscendingOrder, kind="mergesort").reset_index(drop=True)
+        self._apply()
         self.endResetModel()
 
 
@@ -321,3 +394,88 @@ class ClassTypePicker(QtWidgets.QWidget):
             self.cb_type.setEditText(t)
         if emit:
             self.changed.emit()
+
+
+class TableFilter(QtWidgets.QWidget):
+    """Filter bar for a PandasModel: class (all / BC / AC / RGC / other) and type, plus buttons that show or hide
+    the listed rows in 3D (the model's tick-box column)."""
+
+    def __init__(self, model, class_col, type_col, parent=None):
+        super().__init__(parent)
+        self.model, self.class_col, self.type_col = model, class_col, type_col
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.cb_class = QtWidgets.QComboBox()
+        self.cb_type = QtWidgets.QComboBox()
+        self.cb_type.setMaxVisibleItems(25)
+        self.cb_type.setMinimumContentsLength(14)
+        self.lbl = QtWidgets.QLabel("")
+        self.b_show = QtWidgets.QPushButton("show listed in 3D")
+        self.b_hide = QtWidgets.QPushButton("hide listed in 3D")
+        self.b_show.setToolTip("Tick the 3D box of every row in the table as filtered now")
+        self.b_hide.setToolTip("Untick the 3D box of every row in the table as filtered now")
+        for w in (QtWidgets.QLabel("filter:"), self.cb_class, self.cb_type, self.lbl):
+            lay.addWidget(w)
+        lay.addStretch(1)
+        lay.addWidget(self.b_show); lay.addWidget(self.b_hide)
+        self.cb_class.currentIndexChanged.connect(self._class_changed)
+        self.cb_type.currentIndexChanged.connect(self._apply)
+        self.b_show.clicked.connect(lambda: model.set_checked_listed(True))
+        self.b_hide.clicked.connect(lambda: model.set_checked_listed(False))
+        self.refresh()
+
+    def _groups(self, df):
+        return df[self.class_col].map(class_group) if self.class_col in df else pd.Series("other", index=df.index)
+
+    def refresh(self):
+        """Call after model.set(): rebuild the choices, keeping the current ones when possible."""
+        df = self.model.full()
+        g_cur, t_cur = self.cb_class.currentData(), self.cb_type.currentData()
+        self.cb_class.blockSignals(True)
+        self.cb_class.clear()
+        self.cb_class.addItem(f"all classes ({len(df)})", None)
+        if len(df):
+            g = self._groups(df)
+            for name in CLASS_GROUPS:
+                n = int((g == name).sum())
+                if n:
+                    self.cb_class.addItem(f"{name} ({n})", name)
+        i = self.cb_class.findData(g_cur)
+        self.cb_class.setCurrentIndex(i if i >= 0 else 0)
+        self.cb_class.blockSignals(False)
+        self._fill_types(t_cur)
+        self._apply()
+
+    def _fill_types(self, keep=None):
+        df = self.model.full()
+        g = self.cb_class.currentData()
+        self.cb_type.blockSignals(True)
+        self.cb_type.clear()
+        self.cb_type.addItem("all types", None)
+        if len(df) and self.type_col in df:
+            sub = df if g is None else df[self._groups(df) == g]
+            vc = sub[self.type_col].fillna("(none)").astype(str).value_counts()
+            for t, n in vc.items():
+                self.cb_type.addItem(f"{t} ({n})", t)
+        i = self.cb_type.findData(keep)
+        self.cb_type.setCurrentIndex(i if i >= 0 else 0)
+        self.cb_type.blockSignals(False)
+
+    def _class_changed(self, *_):
+        self._fill_types(self.cb_type.currentData())
+        self._apply()
+
+    def _apply(self, *_):
+        g, t = self.cb_class.currentData(), self.cb_type.currentData()
+        if g is None and t is None:
+            self.model.set_filter(None)
+        else:
+            def fn(df, g=g, t=t):
+                m = np.ones(len(df), bool)
+                if g is not None:
+                    m &= (self._groups(df) == g).to_numpy()
+                if t is not None and self.type_col in df:
+                    m &= (df[self.type_col].fillna("(none)").astype(str) == t).to_numpy()
+                return m
+            self.model.set_filter(fn)
+        self.lbl.setText(f"{len(self.model.df())} of {len(self.model.full())} rows")

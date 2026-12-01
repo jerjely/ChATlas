@@ -7,6 +7,8 @@ from .common import hrow, run_in_thread
 
 
 class SettingsTab(QtWidgets.QWidget):
+    colors_changed = QtCore.Signal()
+
     def __init__(self, ctx, log, parent=None):
         super().__init__(parent)
         self.ctx, self.log = ctx, log
@@ -99,6 +101,33 @@ class SettingsTab(QtWidgets.QWidget):
         b_all.clicked.connect(lambda: self._clear(confirm="Delete ALL cached meshes? They will be downloaded again when needed."))
         b_open.clicked.connect(lambda: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(self.ctx.settings.mesh_cache)))
 
+        # colours
+        from .colors import FIXED_LABELS, SCHEMES, STORE
+        g5 = QtWidgets.QGroupBox("Colours")
+        v5 = QtWidgets.QVBoxLayout(g5)
+        self.cb_scheme = QtWidgets.QComboBox()
+        self.cb_scheme.addItems(list(SCHEMES))
+        self.cb_scheme.setCurrentText(STORE.scheme)
+        self.cb_scheme.setToolTip("Colours given automatically to cell types and cells (types you coloured yourself keep their colour)")
+        self.lbl_swatch = QtWidgets.QLabel()
+        v5.addWidget(hrow("colour scheme", self.cb_scheme, self.lbl_swatch, None))
+        self.color_buttons = {}
+        row = []
+        for key, lab in FIXED_LABELS.items():
+            b = QtWidgets.QPushButton(lab)
+            b.clicked.connect(lambda _=False, k=key: self._pick_fixed(k))
+            self.color_buttons[key] = b
+            row.append(b)
+        b_reset = QtWidgets.QPushButton("Reset all colours")
+        b_reset.setToolTip("Back to the default scheme and colours; forgets the colours you picked for types")
+        b_reset.clicked.connect(self._reset_colors)
+        v5.addWidget(hrow(*row, None, b_reset))
+        v5.addWidget(QtWidgets.QLabel("Right-click a partner type (Synapse partners) or a cell (Cell viewer) to give it its own colour. "
+                                      "A type keeps its colour in every tab and graph."))
+        lay.addWidget(g5)
+        self.cb_scheme.currentTextChanged.connect(self._set_scheme)
+        self._update_color_widgets()
+
         self.btn_save = QtWidgets.QPushButton("Save settings"); self.btn_save.setObjectName("primary")
         lay.addWidget(hrow(self.btn_save, None))
         lay.addStretch(1)
@@ -110,6 +139,39 @@ class SettingsTab(QtWidgets.QWidget):
         b_cache.clicked.connect(lambda: self._dir(self.ed_cache))
         b_out.clicked.connect(lambda: self._dir(self.ed_out))
         self.btn_save.clicked.connect(self.save)
+
+    # ------------------------------------------------------------------ colours
+    def _update_color_widgets(self):
+        from .colors import STORE
+        sw = "".join(f'<span style="color:{c}">&#9632;</span>' for c in STORE.palette[:12])
+        self.lbl_swatch.setText(f'<span style="font-size:16px">{sw}</span>')
+        for key, b in self.color_buttons.items():
+            c = STORE.get(key)
+            fg = "#000000" if QtGui.QColor(c).lightness() > 140 else "#ffffff"
+            b.setStyleSheet(f"background:{c}; color:{fg};")
+
+    def _set_scheme(self, name):
+        from .colors import STORE
+        STORE.set_scheme(name)
+        self._update_color_widgets()
+        self.colors_changed.emit()
+        self.log(f"colour scheme: {name}")
+
+    def _pick_fixed(self, key):
+        from .colors import FIXED_LABELS, STORE
+        c = QtWidgets.QColorDialog.getColor(QtGui.QColor(STORE.get(key)), self, f"Colour of the {FIXED_LABELS[key]}")
+        if c.isValid():
+            STORE.set_fixed(key, c.name())
+            self._update_color_widgets()
+            self.colors_changed.emit()
+
+    def _reset_colors(self):
+        from .colors import DEFAULT_SCHEME, STORE
+        STORE.reset_all()
+        self.cb_scheme.blockSignals(True); self.cb_scheme.setCurrentText(DEFAULT_SCHEME); self.cb_scheme.blockSignals(False)
+        STORE.set_scheme(DEFAULT_SCHEME)
+        self._update_color_widgets()
+        self.colors_changed.emit()
 
     def refresh_cache(self):
         st = self.ctx.meshes.stats()
