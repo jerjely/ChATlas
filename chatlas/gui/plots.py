@@ -165,10 +165,22 @@ def _fmt_p(p):
 
 def spatial_maps_figure(summary, details, target_uv, colors, order, origin=None):
     """One x–y map per partner type: target arbor, the type's mosaic in the field, contacted cells and contacts."""
-    order = [t for t in order if t in details and len(details[t]["contacts"]) >= 2]
+    small = [t for t in order if t in details and len(details[t]["contacts"]) < 3]
+    order = [t for t in order if t in details and len(details[t]["contacts"]) >= 3]
     n = max(len(order), 1)
-    ncol = min(3, n); nrow = int(np.ceil(n / ncol))
-    fig = Figure(figsize=(5.2 * ncol, 5.3 * nrow + 0.6), layout="constrained")
+    ncol = min(4, n); nrow = int(np.ceil(n / ncol))
+    fig = Figure(figsize=(4.4 * ncol, 4.6 * nrow + 0.9), layout="constrained")
+    # one set of limits for every panel: the target arbor (and anything drawn) with a margin, equal scale
+    pts = [np.asarray(target_uv, float)[:, :2]] if len(target_uv) else []
+    for t in order:
+        c = details[t]["contacts"]
+        pts.append(c[["u", "v"]].to_numpy(float))
+        pts.append(c[["soma_u", "soma_v"]].dropna().to_numpy(float))
+    P = np.vstack([p for p in pts if len(p)]) if pts else np.zeros((1, 2))
+    lo, hi = np.percentile(P, 0.5, axis=0), np.percentile(P, 99.5, axis=0)
+    half = max(hi - lo) / 2 * 1.08 + 5
+    mid = (lo + hi) / 2
+    xlim, ylim = (mid[0] - half, mid[0] + half), (mid[1] - half, mid[1] + half)
     rng = np.random.default_rng(0)
     T = np.asarray(target_uv, float)
     if len(T) > 8000:
@@ -199,13 +211,16 @@ def spatial_maps_figure(summary, details, target_uv, colors, order, origin=None)
                      f"somata: {short(r.somata_in_mosaic, r.soma_p_clustered, r.soma_p_even)}", fontsize=7)
         if origin is not None:
             ax.scatter([origin[0]], [origin[1]], marker="*", s=160, color="k", zorder=5, label="target soma / origin")
-        ax.set_aspect("equal", adjustable="datalim"); ax.set_xlabel("u (µm)", fontsize=8); ax.set_ylabel("v (µm)", fontsize=8)
+        ax.set_xlim(*xlim); ax.set_ylim(*ylim)
+        ax.set_aspect("equal", adjustable="box"); ax.set_xlabel("u (µm)", fontsize=8); ax.set_ylabel("v (µm)", fontsize=8)
         ax.tick_params(labelsize=7)
         if k == 0:
             handles, labs = ax.get_legend_handles_labels()
     if order:
         fig.legend(handles, labs, loc="outside lower center", ncol=2, fontsize=7, frameon=False)
-    fig.suptitle("Partners in the retinal plane\ngrey dots = target arbor; lines join each partner's soma to its contact", fontsize=8)
+    note = f"\nnot mapped (fewer than 3 partners): {', '.join(small)}" if small else ""
+    fig.suptitle("Partners in the retinal plane\ngrey dots = target arbor; lines join each partner's soma to its contact" + note,
+                 fontsize=8)
     return fig
 
 
@@ -412,6 +427,38 @@ def network_table(R, types):
     return pd.DataFrame(rows)
 
 
+def stratification_layers(tf, s, rel=0.25, min_bins=2):
+    """The target's arbor layers from its depth profile: contiguous depth ranges (inside the IPL proper) where
+    the smoothed membrane density is >= rel of its maximum. Returns [(lo, hi, peak, share)] and (centres, profile)."""
+    keys = [k for k in (tf or {}) if k.startswith("p") and k[1:2] in "+-"]
+    if not keys:
+        return [], (np.array([]), np.array([]))
+    centres = np.array([float(k[1:]) for k in keys])
+    prof = np.array([tf[k] for k in keys], float)
+    o = np.argsort(centres); centres, prof = centres[o], prof[o]
+    lo_a, hi_a = getattr(s, "arbor_range", (-0.95, 1.95))
+    inside = (centres >= lo_a) & (centres <= hi_a)
+    sm = np.convolve(np.where(inside, prof, 0), [1, 2, 1], mode="same") / 4
+    if sm.max() <= 0:
+        return [], (centres, prof)
+    on = sm >= rel * sm.max()
+    layers, i, b = [], 0, (centres[1] - centres[0]) if len(centres) > 1 else 0.1
+    total = sm.sum()
+    while i < len(on):
+        if on[i]:
+            j = i
+            while j + 1 < len(on) and on[j + 1]:
+                j += 1
+            if j - i + 1 >= min_bins:
+                k = i + int(np.argmax(sm[i:j + 1]))
+                layers.append((float(centres[i] - b / 2), float(centres[j] + b / 2), float(centres[k]),
+                               float(sm[i:j + 1].sum() / total)))
+            i = j + 1
+        else:
+            i += 1
+    return layers, (centres, prof)
+
+
 def network_schematic_figure(R, colors, types, s, title=None, target_name="target cell"):
     """Side view of the target cell and one cartoon cell per partner type, each at its measured ChAT depth."""
     from matplotlib.patches import Ellipse, FancyBboxPatch
@@ -421,8 +468,10 @@ def network_schematic_figure(R, colors, types, s, title=None, target_name="targe
         N = N.assign(_k=N.kind.map(order)).sort_values(["_k", "syn_depth"]).drop(columns="_k").reset_index(drop=True)
     n = max(len(N), 1)
     W = n + 1.6
-    fig = Figure(figsize=(max(9, 1.15 * n + 3.5), 8.2), layout="constrained")
-    ax = fig.add_subplot(1, 1, 1)
+    fig = Figure(figsize=(max(10, 1.15 * n + 5.0), 8.2), layout="constrained")
+    gs = fig.add_gridspec(1, 2, width_ratios=[max(7.0, 1.15 * n + 3.5), 1.5])
+    ax = fig.add_subplot(gs[0])
+    axp = fig.add_subplot(gs[1], sharey=ax)
     top, bot = IPL_INL_EDGE - 2.0, IPL_GCL_EDGE + 1.2
     # layers
     ax.axhspan(top, IPL_INL_EDGE, color="#efe7f5", zorder=0)
@@ -443,18 +492,25 @@ def network_schematic_figure(R, colors, types, s, title=None, target_name="targe
         if len(row):
             t_cls = str(row.cls.iloc[0])
     tcol = "#00a050"
-    t_med = tf.get("median", np.nan)
-    t_lo, t_hi = tf.get("q10", np.nan), tf.get("q90", np.nan)
-    if np.isnan(t_med) and len(R.ann):
-        t_med = float(R.ann.syn_depth.median())
-        t_lo, t_hi = t_med - 0.1, t_med + 0.1
+    layers, (pc, pp) = stratification_layers(tf, s)
+    if not layers:                                   # no profile: fall back to the synapse depths
+        t_med = float(R.ann.syn_depth.median()) if len(R.ann) else 0.5
+        layers = [(t_med - 0.1, t_med + 0.1, t_med, 1.0)]
+    peaks = [L[2] for L in layers]
+    main = max(layers, key=lambda L: L[3])[2]        # the layer with most membrane
     x0, x1 = -0.4, W - 0.6
-    ax.add_patch(FancyBboxPatch((x0, t_lo), x1 - x0, max(t_hi - t_lo, 0.04), boxstyle="round,pad=0,rounding_size=0.06",
-                                color=tcol, alpha=0.28, lw=0, zorder=2))
     xs = np.linspace(x0, x1, 400)
-    ax.plot(xs, t_med + 0.03 * np.sin(xs * 9), color=tcol, lw=3, zorder=3, solid_capstyle="round")
+    for lo, hi, pk, share in layers:                 # one band per arbor layer, line at its peak
+        ax.add_patch(FancyBboxPatch((x0, lo), x1 - x0, max(hi - lo, 0.04), boxstyle="round,pad=0,rounding_size=0.06",
+                                    color=tcol, alpha=0.28, lw=0, zorder=2))
+        ax.plot(xs, pk + 0.03 * np.sin(xs * 9), color=tcol, lw=1.5 + 3 * min(share / max(L[3] for L in layers), 1),
+                zorder=3, solid_capstyle="round")
+        ax.text(x1 + 0.05, pk, f"{pk:.2f}\n{share:.0%}", ha="left", va="center", fontsize=6.5, color="#006830")
     soma_y = IPL_GCL_EDGE + 0.45 if _kind(t_cls) == "RGC" else IPL_INL_EDGE - 0.45
-    ax.plot([x0 + 0.05, x0 + 0.05], [soma_y, t_med], color=tcol, lw=3, zorder=3)
+    far = max(peaks, key=lambda p: abs(p - soma_y))  # primary neurite from the soma through every layer
+    ax.plot([x0 + 0.05, x0 + 0.05], [soma_y, far], color=tcol, lw=3, zorder=3)
+    t_med = main
+    nearest = lambda y: min(peaks, key=lambda p: abs(p - y))
     ax.add_patch(Ellipse((x0 + 0.05, soma_y), 0.42, 0.42, color=tcol, zorder=4))
     ax.text(x0 + 0.05, soma_y + (0.38 if soma_y > 1 else -0.38), f"{target_name}\n{t_cls}".strip(), ha="center",
             va="top" if soma_y > 1 else "bottom", fontsize=8, color="#006830", fontweight="bold")
@@ -487,7 +543,7 @@ def network_schematic_figure(R, colors, types, s, title=None, target_name="targe
             ax.add_patch(Ellipse((x, sy), 0.32, 0.28, color=col, zorder=6, hatch="///" if r.kind == "?" else None,
                                  fill=r.kind != "?", ec=col, lw=1.5))
         # contact with the target: from the partner (at the synapse depth) to the target arbor
-        ax.plot([x, x], [y, t_med], color="#333333", lw=lw, alpha=0.35, zorder=4, solid_capstyle="butt")
+        ax.plot([x, x], [y, nearest(y)], color="#333333", lw=lw, alpha=0.35, zorder=4, solid_capstyle="butt")
         ax.scatter([x], [y], s=25 + 160 * r.synapses / smax, color="#d00000", edgecolors="k", linewidths=0.5, zorder=7)
         if not np.isnan(r.syn_q25):
             ax.plot([x + 0.3, x + 0.3], [r.syn_q25, r.syn_q75], color="#d00000", lw=1, zorder=7)
@@ -495,13 +551,33 @@ def network_schematic_figure(R, colors, types, s, title=None, target_name="targe
         ax.text(x, lab_y, f"{r.type}\n{r.cells} cells · {r.synapses} syn\ndepth {y:.2f}", ha="center",
                 va="top" if r.kind != "RGC" else "bottom", fontsize=7, color=col if col != "#ffffff" else "k", rotation=0,
                 bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.7))
-    ax.set_xlim(-1.2, W)
+    ax.set_xlim(-1.2, W + 0.35)
     ax.set_ylim(bot, top)
+    # the target's depth profile (whole cell, soma and axon included) next to the schematic, same depth axis
+    axp.axhspan(top, IPL_INL_EDGE, color="#efe7f5", zorder=0)
+    axp.axhspan(IPL_INL_EDGE, IPL_GCL_EDGE, color="#f7f7f2", zorder=0)
+    axp.axhspan(IPL_GCL_EDGE, bot, color="#e6f0f5", zorder=0)
+    if len(pp):
+        b = (pc[1] - pc[0]) if len(pc) > 1 else 0.1
+        axp.fill_betweenx(pc, 0, pp / b, step="mid", color=tcol, alpha=0.5, lw=0, label="target membrane")
+    a_syn = R.ann[(R.ann.partner != 0)].syn_depth.dropna() if "syn_depth" in R.ann else []
+    if len(a_syn):
+        edges = np.arange(top, bot + 0.05, 0.1)
+        h, _ = np.histogram(a_syn, bins=edges)
+        axp.step(h / max(h.sum(), 1) / 0.1, (edges[:-1] + edges[1:]) / 2, where="mid", color="#d00000", lw=1.2, label="synapses")
+    for lo, hi, pk, share in layers:
+        axp.axhspan(lo, hi, color=tcol, alpha=0.15, lw=0)
+    for y in (0, 1):
+        axp.axhline(y, color="#7a7a7a", ls="--", lw=0.9)
+    axp.set_xlabel("density", fontsize=8); axp.tick_params(labelsize=7, labelleft=False)
+    axp.set_title("target stratification", fontsize=8); axp.legend(fontsize=6.5, loc="lower right")
+    axp.set_xlim(left=0)
     ax.set_xticks([])
     ax.set_ylabel("ChAT depth (0 = OFF band, 1 = ON band)", fontsize=8)
     ax.tick_params(labelsize=7)
     ax.set_title(title or f"Synaptic partners of {target_name} — side view", fontsize=10)
-    ax.set_xlabel("Red dots: median ChAT depth of the synapses with the target (size and grey bar width = synapses, red bar = IQR).\n"
+    ax.set_xlabel("Green bands: the target's arbor layers (right edge: depth of the layer's peak and its share of the cell's membrane).\n"
+                  "Red dots: median ChAT depth of each type's synapses with the target (size and grey bar width = synapses, red bar = IQR).\n"
                   "Bipolar terminals at their measured depth (q10–q90). Line annotations carry no direction, so no arrows. "
                   "Layer borders are approximate.", fontsize=7, color="#555555")
     return fig

@@ -185,7 +185,15 @@ class PlotDialog(QtWidgets.QDialog):
         lay = QtWidgets.QVBoxLayout(self)
         canvas = FigureCanvasQTAgg(fig)
         lay.addWidget(NavigationToolbar2QT(canvas, self))
-        lay.addWidget(canvas)
+        h_px = int(fig.get_figheight() * fig.dpi)
+        if h_px > 1150:                   # many panels: scroll instead of squeezing them into the window
+            canvas.setMinimumHeight(h_px)
+            scroll = QtWidgets.QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(canvas)
+            lay.addWidget(scroll)
+        else:
+            lay.addWidget(canvas)
         self.fig = fig
 
 
