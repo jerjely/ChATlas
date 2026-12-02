@@ -8,7 +8,7 @@ from qtpy import QtCore, QtWidgets
 
 from ..core.celltypes import cells_of_type, context_cells, type_catalog
 from ..core.chat import features, fit_frame_from_sacs, profile_bins, qc_flags, query_points_for_disc
-from .common import CLASS_COLORS, PALETTE, PlotDialog, hrow, make_table, ngl_open, run_in_thread
+from .common import CLASS_COLORS, PALETTE, PlotDialog, TableFilter, hrow, make_table, ngl_open, run_in_thread
 from .colors import STORE
 from .plots import strat_figure
 from .viewer import Viewer3D
@@ -91,7 +91,16 @@ class CellTypeTab(QtWidgets.QWidget):
         self.viewer = Viewer3D()
         right.addWidget(self.viewer)
         self.table, self.model = make_table()
-        right.addWidget(self.table)
+        self.model.check_col = "3D"
+        self.tfilter = TableFilter(self.model, None, None, show_selected=self.show_selected)
+        self.selected = set()                    # cells ticked in the table's 3D column
+        self.model.checkToggled.connect(self._row_visible)
+        self.table.color_handler = lambda rid: self.viewer.pick_color(f"c:{rid}", f"Colour of {rid}") \
+            if f"c:{rid}" in self.viewer.items else None
+        self.viewer.visibilityChanged.connect(self._hidden_in_3d)
+        box = QtWidgets.QWidget(); vb = QtWidgets.QVBoxLayout(box); vb.setContentsMargins(0, 0, 0, 0)
+        vb.addWidget(self.tfilter); vb.addWidget(self.table)
+        right.addWidget(box)
         right.setSizes([650, 250])
         split.addWidget(right)
         split.setSizes([340, 1100])
@@ -255,7 +264,8 @@ class CellTypeTab(QtWidgets.QWidget):
                 v.add_points(f"ctx:{cls}", pts[sub_idx], CLASS_COLORS.get(cls, "#cccccc"), group="context", labels=labs, size=6)
         v.reset_view()
         cols = ["root_id", "label_source", "label", "auto_type", "dist_um", "x", "y", "z"]
-        self.model.set(self.cells[[c for c in cols if c in self.cells]].round(1))
+        self.selected = set(int(k[2:]) for k in v.items if k.startswith("c:"))
+        self._set_table(self.cells[[c for c in cols if c in self.cells]].round(1))
         self.btn_strat.setEnabled(frame is not None)
         self.btn_export.setEnabled(True)
         self.btn_ngl.setEnabled(True)
@@ -268,6 +278,32 @@ class CellTypeTab(QtWidgets.QWidget):
                        descriptions=[str(r) for r in self.cells.dropna(subset=["x"]).root_id])] if len(som) else []
         pos = (self.center[0], self.center[1], float(np.median(som[:, 2]))) if len(som) else None
         ngl_open(self, segs, layers, pos, layer_name=str(self.cur_type))
+
+    # ------------------------------------------------------------------ table ↔ 3D
+    def _set_table(self, T):
+        T = T.copy()
+        T.insert(0, "3D", T.root_id.isin(self.selected))
+        self.model.set(T)
+        self.tfilter.refresh()
+
+    def _row_visible(self, rid, on):
+        rid = int(rid)
+        (self.selected.add if on else self.selected.discard)(rid)
+        self.viewer.set_visible(f"c:{rid}", on)
+        self.viewer.render()
+
+    def show_selected(self):
+        """Show the ticked cells, hide the others (all cells of the type are already loaded)."""
+        for key in [k for k in self.viewer.items if k.startswith("c:")]:
+            self.viewer.set_visible(key, int(key[2:]) in self.selected)
+        self.viewer.render()
+
+    def _hidden_in_3d(self, key, on):
+        if key.startswith("c:") and not on:
+            rid = int(key[2:])
+            self.selected.discard(rid)
+            self.model.set_checked_key(rid, False)
+            self.tfilter.update_count()
 
     def row_clicked(self, idx):
         rid = int(self.model.df().iloc[idx.row()]["root_id"])
@@ -315,7 +351,7 @@ class CellTypeTab(QtWidgets.QWidget):
         PlotDialog(fig, f"{self.cur_type}: stratification and mosaic", self).show()
         merged = self.cells.merge(f.drop(columns=["hull"], errors="ignore"), on="root_id", how="left")
         keep = ["root_id", "label_source", "dist_um", "qc", "median", "q10", "q90", "thickness", "term_diam_um", "x", "y", "z"]
-        self.model.set(merged[[c for c in keep if c in merged]].round(3))
+        self._set_table(merged[[c for c in keep if c in merged]].round(3))
         self.cells_feat = merged
         self.log(f"stratification: {len(f[f.qc == 'ok'])} of {len(f)} cells pass QC "
                  f"(median depth {ok['median'].median():.2f}, diameter {ok.term_diam_um.median():.1f} µm)")

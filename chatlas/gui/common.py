@@ -192,6 +192,21 @@ class PandasModel(QtCore.QAbstractTableModel):
         key = self._full.iat[j, self._full.columns.get_loc(self.key_col)] if self.key_col in self._full else j
         self.checkToggled.emit(key, bool(on))
 
+    def set_checked_key(self, key, on):
+        """Set a row's tick by key without emitting checkToggled (e.g. the cell was hidden from the 3D menu)."""
+        if self.check_col is None or self.key_col not in self._full:
+            return
+        m = (self._full[self.key_col] == key).to_numpy()
+        if not m.any():
+            return
+        self._full.loc[m, self.check_col] = bool(on)
+        self.beginResetModel(); self._apply(); self.endResetModel()
+
+    def checked_keys(self):
+        if self.check_col is None or self.key_col not in self._full or not len(self._full):
+            return []
+        return list(self._full.loc[self._full[self.check_col].astype(bool), self.key_col])
+
     def set_checked_listed(self, on):
         """Tick / untick every row currently listed (after filtering)."""
         if self.check_col is None:
@@ -237,12 +252,18 @@ def make_table():
         m = QtWidgets.QMenu(view)
         a1 = m.addAction("Copy cell")
         a2 = m.addAction("Copy root ID")
-        act = m.exec_(view.viewport().mapToGlobal(pos)) if hasattr(m, "exec_") else m.exec(view.viewport().mapToGlobal(pos))
         df = model.df()
+        a3 = None
+        if getattr(view, "color_handler", None) is not None and "root_id" in df:
+            m.addSeparator()
+            a3 = m.addAction("Change colour in 3D…")
+        act = m.exec_(view.viewport().mapToGlobal(pos)) if hasattr(m, "exec_") else m.exec(view.viewport().mapToGlobal(pos))
         if act == a1:
             QtWidgets.QApplication.clipboard().setText(str(df.iat[idx.row(), idx.column()]))
         elif act == a2 and "root_id" in df:
             QtWidgets.QApplication.clipboard().setText(str(df.iloc[idx.row()]["root_id"]))
+        elif a3 is not None and act == a3:
+            view.color_handler(int(df.iloc[idx.row()]["root_id"]))
     view.customContextMenuRequested.connect(menu)
     return view, model
 
@@ -397,10 +418,10 @@ class ClassTypePicker(QtWidgets.QWidget):
 
 
 class TableFilter(QtWidgets.QWidget):
-    """Filter bar for a PandasModel: class (all / BC / AC / RGC / other) and type, plus buttons that show or hide
-    the listed rows in 3D (the model's tick-box column)."""
+    """Bar above a table: filter by class (all / BC / AC / RGC / other) and type (leave out with class_col=None),
+    'Select all' / 'Select none' for the rows listed, and 'Show selected in 3D' (show_selected callback)."""
 
-    def __init__(self, model, class_col, type_col, parent=None):
+    def __init__(self, model, class_col, type_col, show_selected=None, parent=None):
         super().__init__(parent)
         self.model, self.class_col, self.type_col = model, class_col, type_col
         lay = QtWidgets.QHBoxLayout(self)
@@ -410,22 +431,35 @@ class TableFilter(QtWidgets.QWidget):
         self.cb_type.setMaxVisibleItems(25)
         self.cb_type.setMinimumContentsLength(14)
         self.lbl = QtWidgets.QLabel("")
-        self.b_show = QtWidgets.QPushButton("show listed in 3D")
-        self.b_hide = QtWidgets.QPushButton("hide listed in 3D")
-        self.b_show.setToolTip("Tick the 3D box of every row in the table as filtered now")
-        self.b_hide.setToolTip("Untick the 3D box of every row in the table as filtered now")
-        for w in (QtWidgets.QLabel("filter:"), self.cb_class, self.cb_type, self.lbl):
-            lay.addWidget(w)
+        self.b_all = QtWidgets.QPushButton("Select all")
+        self.b_none = QtWidgets.QPushButton("Select none")
+        self.b_show = QtWidgets.QPushButton("Show selected in 3D"); self.b_show.setObjectName("primary")
+        self.b_all.setToolTip("Tick every row listed (as filtered now)")
+        self.b_none.setToolTip("Untick every row listed (as filtered now)")
+        self.b_show.setToolTip("Load and show the ticked cells in 3D; unticked cells are hidden")
+        if class_col is not None:
+            for w in (QtWidgets.QLabel("filter:"), self.cb_class, self.cb_type):
+                lay.addWidget(w)
+        lay.addWidget(self.lbl)
         lay.addStretch(1)
-        lay.addWidget(self.b_show); lay.addWidget(self.b_hide)
+        for w in (self.b_all, self.b_none, self.b_show):
+            lay.addWidget(w)
+        self.b_show.setVisible(show_selected is not None)
         self.cb_class.currentIndexChanged.connect(self._class_changed)
         self.cb_type.currentIndexChanged.connect(self._apply)
-        self.b_show.clicked.connect(lambda: model.set_checked_listed(True))
-        self.b_hide.clicked.connect(lambda: model.set_checked_listed(False))
+        self.b_all.clicked.connect(lambda: model.set_checked_listed(True))
+        self.b_none.clicked.connect(lambda: model.set_checked_listed(False))
+        if show_selected is not None:
+            self.b_show.clicked.connect(show_selected)
+        model.checkToggled.connect(self.update_count)
         self.refresh()
 
     def _groups(self, df):
-        return df[self.class_col].map(class_group) if self.class_col in df else pd.Series("other", index=df.index)
+        return df[self.class_col].map(class_group) if self.class_col and self.class_col in df else pd.Series("other", index=df.index)
+
+    def update_count(self, *_):
+        sel = len(self.model.checked_keys())
+        self.lbl.setText(f"{len(self.model.df())} of {len(self.model.full())} rows · {sel} selected")
 
     def refresh(self):
         """Call after model.set(): rebuild the choices, keeping the current ones when possible."""
@@ -478,4 +512,5 @@ class TableFilter(QtWidgets.QWidget):
                     m &= (df[self.type_col].fillna("(none)").astype(str) == t).to_numpy()
                 return m
             self.model.set_filter(fn)
-        self.lbl.setText(f"{len(self.model.df())} of {len(self.model.full())} rows")
+        sel = len(self.model.checked_keys())
+        self.lbl.setText(f"{len(self.model.df())} of {len(self.model.full())} rows · {sel} selected")

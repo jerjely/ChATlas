@@ -74,6 +74,8 @@ class CellTab(QtWidgets.QWidget):
         self.lst.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self.lst.customContextMenuRequested.connect(self._cell_menu)
         self.lst.setToolTip("Tick to show; right-click a cell to change its colour")
+        self.viewer.colorChanged.connect(self._color_from_3d)
+        self.viewer.visibilityChanged.connect(self._hidden_in_3d)
         self.lst.currentItemChanged.connect(lambda cur, prev: self._show_info(cur))
         b_rm.clicked.connect(self._remove)
         b_clear.clicked.connect(self._clear)
@@ -218,6 +220,28 @@ class CellTab(QtWidgets.QWidget):
             d["color"] = c.name()
             self.viewer.set_color(f"c:{rid}", d["color"])
             it.setForeground(QtGui.QBrush(QtGui.QColor(d["color"])))
+
+    def _list_item(self, rid):
+        for i in range(self.lst.count()):
+            if self.lst.item(i).data(QtCore.Qt.UserRole) == rid:
+                return self.lst.item(i)
+        return None
+
+    def _color_from_3d(self, key, color):
+        """A cell recoloured from the 3D right-click menu: keep the list in step."""
+        if key.startswith("c:"):
+            rid = int(key[2:])
+            if rid in self.cells:
+                self.cells[rid]["color"] = color
+            it = self._list_item(rid)
+            if it is not None:
+                it.setForeground(QtGui.QBrush(QtGui.QColor(color)))
+
+    def _hidden_in_3d(self, key, on):
+        if key.startswith("c:"):
+            it = self._list_item(int(key[2:]))
+            if it is not None:
+                self.lst.blockSignals(True); it.setCheckState(QtCore.Qt.Unchecked); self.lst.blockSignals(False)
 
     def recolor_all(self):
         for key, name in (("OFF", "off_surface"), ("ON", "on_surface")):

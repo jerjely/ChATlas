@@ -20,6 +20,8 @@ def faces_to_pv(faces):
 
 class Viewer3D(QtWidgets.QWidget):
     picked = QtCore.Signal(object)          # world position (np.array) of a pick
+    colorChanged = QtCore.Signal(str, str)  # key, new colour (picked from the 3D right-click menu)
+    visibilityChanged = QtCore.Signal(str, bool)   # key hidden from the 3D right-click menu
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -48,6 +50,10 @@ class Viewer3D(QtWidgets.QWidget):
         if iren is not None:
             iren.add_observer("MouseMoveEvent", self._on_move)
             iren.add_observer("LeftButtonPressEvent", self._on_left)
+            iren.add_observer("RightButtonPressEvent", self._on_right_press)
+            iren.add_observer("RightButtonReleaseEvent", self._on_right_release)
+        self._right_at = None
+        self.menu_extra = None     # optional fn(key) -> [(label, callable)] for extra right-click entries
 
     # ------------------------------------------------------------------ content
     def clear(self):
@@ -229,6 +235,70 @@ class Viewer3D(QtWidgets.QWidget):
         self.cancel_pick()
         self.mark(pos)
         self.picked.emit(pos)
+
+    # ------------------------------------------------------------------ right-click menu on a mesh
+    def _key_at(self, x, y):
+        if not self._cell_picker.Pick(x, y, 0, self.plotter.renderer):
+            return None
+        actor = self._cell_picker.GetActor()
+        return next((k for k, it in self.items.items() if it["actor"] is actor and not k.startswith("__")), None)
+
+    def _on_right_press(self, obj, event):
+        self._right_at = self.plotter.iren.get_event_position()
+
+    def _on_right_release(self, obj, event):
+        start, self._right_at = self._right_at, None
+        if start is None:
+            return
+        x, y = self.plotter.iren.get_event_position()
+        if abs(x - start[0]) + abs(y - start[1]) > 4:          # that was a right-drag (zoom), not a click
+            return
+        key = self._key_at(x, y)
+        if key is None:
+            return
+        QtCore.QTimer.singleShot(0, lambda: self._mesh_menu(key, x, y))
+
+    def _mesh_menu(self, key, x, y):
+        it = self.items.get(key)
+        if it is None:
+            return
+        lab = it["labels"] if isinstance(it["labels"], str) and it["labels"] else key
+        menu = QtWidgets.QMenu(self)
+        head = menu.addAction(lab[:80]); head.setEnabled(False)
+        menu.addSeparator()
+        a_col = menu.addAction("Change colour…")
+        a_hide = menu.addAction("Hide")
+        extra = []
+        if self.menu_extra is not None:
+            try:
+                extra = list(self.menu_extra(key) or [])
+            except Exception:
+                extra = []
+            if extra:
+                menu.addSeparator()
+        acts = {menu.addAction(text): fn for text, fn in extra}
+        h = self.plotter.interactor.height()
+        act = menu.exec(self.plotter.interactor.mapToGlobal(QtCore.QPoint(int(x), int(h - y))))
+        if act is a_col:
+            self.pick_color(key)
+        elif act is a_hide:
+            self.set_visible(key, False)
+            self.plotter.render()
+            self.visibilityChanged.emit(key, False)
+        elif act in acts:
+            acts[act]()
+
+    def pick_color(self, key, title=None):
+        """Colour dialog for one mesh; applies it and emits colorChanged. Returns the colour or None."""
+        if key not in self.items:
+            return None
+        cur = QtGui.QColor.fromRgbF(*self.items[key]["actor"].GetProperty().GetColor())
+        c = QtWidgets.QColorDialog.getColor(cur, self, title or "Colour")
+        if not c.isValid():
+            return None
+        self.set_color(key, c.name())
+        self.colorChanged.emit(key, c.name())
+        return c.name()
 
     def mark(self, pos, color="#ff3355", key="__pick__"):
         if key in self.items:

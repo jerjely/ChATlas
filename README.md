@@ -72,6 +72,12 @@ Clicking a table row copies the root ID and centres the view on that partner.
 3. **Show cells** – meshes of all cells of that type with soma in the region, optional ChAT surfaces and somata of all labelled cells nearby (hover for class/type/ID).
 4. **Stratification & mosaic** – per-cell depth profiles, outlines at the main stratification depth (mosaic) and depth vs size; the table gains the measurements.
 
+## Tables, 3D views and colours
+
+- **Tables** (Synapse partners, Stratification search, Cell types) have a **3D** tick box per cell. **Select all / Select none** act on the rows listed; the filter above the table narrows them by class (BC / AC / RGC / other) and type. **Show selected in 3D** loads the ticked cells and shows exactly those.
+- **Right-click a cell in any 3D view** to change its colour or hide it (partner cells: also *change the colour of the whole type*). Right-clicking a table row offers the same colour change.
+- **Colours** of types are kept in every tab, graph and session. Pick a colour scheme (including a colour-blind safe one), the target and ChAT surface colours in **Settings → Colours**; right-click a partner type or a Cell viewer cell to give it its own colour.
+
 ## Viewing in Neuroglancer
 
 Every tab has an **Open in Neuroglancer** button. It builds a Neuroglancer state with the current selection (cells coloured as in ChATlas, synapse points / somata / search square as annotation layers), uploads it to the dataset's CAVE state server and opens the link in the browser (the link is also copied). Neuroglancer streams multi-resolution meshes, so it is the fastest way to look at many large cells; use ChATlas for selection and analysis.
@@ -88,7 +94,7 @@ Every tab has an **Open in Neuroglancer** button. It builds a Neuroglancer state
 Installers are built automatically by GitHub Actions (`.github/workflows/build-installers.yml`) from one conda-forge environment (package list in `installer/construct.yaml`): macOS `.pkg` files with conda **constructor**; the Windows `.exe` with **conda-pack** + **Inno Setup** (`installer/chatlas.iss`), which upgrades in place. The Windows build is test-installed twice (fresh install, then an upgrade over it) before it is published.
 
 1. Set the new version in `chatlas/__init__.py` and `pyproject.toml`.
-2. Commit, then tag and push: `git tag v1.7.8 && git push origin v1.7.8` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
+2. Commit, then tag and push: `git tag v1.7.9 && git push origin v1.7.9` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
 3. About 20–30 minutes later the release appears under **Releases** with the three installers attached.
 
 The workflow can also be started by hand from the **Actions** tab (installers are then kept as workflow artifacts for one day).

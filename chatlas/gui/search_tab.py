@@ -86,12 +86,11 @@ class SearchTab(QtWidgets.QWidget):
         self.btn_cancel = QtWidgets.QPushButton("Cancel"); self.btn_cancel.setEnabled(False)
         self.prog = QtWidgets.QProgressBar(); self.prog_lbl = QtWidgets.QLabel("")
         self.chk_hits = QtWidgets.QCheckBox("table: hits only"); self.chk_hits.setChecked(True)
-        self.btn_3d = QtWidgets.QPushButton("Show hits in 3D"); self.btn_3d.setEnabled(False)
         self.btn_prof = QtWidgets.QPushButton("Profiles…"); self.btn_prof.setEnabled(False)
         self.btn_export = QtWidgets.QPushButton("Export table…"); self.btn_export.setEnabled(False)
         self.btn_ngl = QtWidgets.QPushButton("Open hits in Neuroglancer"); self.btn_ngl.setEnabled(False)
         for w in (hrow(self.btn_go, self.btn_cancel), self.prog, self.prog_lbl, self.chk_hits,
-                  hrow(self.btn_3d, self.btn_prof), self.btn_ngl, self.btn_export):
+                  self.btn_prof, self.btn_ngl, self.btn_export):
             L.addWidget(w)
         L.addStretch(1)
         scroll = QtWidgets.QScrollArea(); scroll.setWidget(left); scroll.setWidgetResizable(True); scroll.setMinimumWidth(360)
@@ -102,9 +101,11 @@ class SearchTab(QtWidgets.QWidget):
         right.addWidget(self.viewer)
         self.table, self.model = make_table()
         self.model.check_col = "3D"
-        self.tfilter = TableFilter(self.model, "cls", "any_type")
-        self.hidden = set()                      # cells unticked in the table's 3D column
+        self.tfilter = TableFilter(self.model, "cls", "any_type", show_selected=self.show_selected)
+        self.selected = set()                    # cells ticked in the table's 3D column (hits, to start with)
         self.model.checkToggled.connect(self._row_visible)
+        self.table.color_handler = lambda rid: self._color_cell(rid)
+        self.viewer.visibilityChanged.connect(self._hidden_in_3d)
         box = QtWidgets.QWidget(); vb = QtWidgets.QVBoxLayout(box); vb.setContentsMargins(0, 0, 0, 0)
         vb.addWidget(self.tfilter); vb.addWidget(self.table)
         right.addWidget(box)
@@ -115,7 +116,6 @@ class SearchTab(QtWidgets.QWidget):
         self.btn_go.clicked.connect(self.search)
         self.btn_cancel.clicked.connect(lambda: getattr(self, "worker", None) and self.worker.cancel())
         self.chk_hits.toggled.connect(self._fill_table)
-        self.btn_3d.clicked.connect(self.show_3d)
         self.btn_prof.clicked.connect(self.profiles)
         self.btn_export.clicked.connect(self.export)
         self.btn_ngl.clicked.connect(self.open_ngl)
@@ -192,7 +192,7 @@ class SearchTab(QtWidgets.QWidget):
     def _done(self, R):
         self.fill_types()                        # the search loaded the tables: offer all types from now on
         self.R = R
-        self.hidden = set()
+        self.selected = set(int(r) for r in R.table.root_id[R.table.hit])
         self.btn_go.setEnabled(True); self.btn_cancel.setEnabled(False)
         self.prog.setMaximum(1); self.prog.setValue(1)
         T = R.table
@@ -201,7 +201,7 @@ class SearchTab(QtWidgets.QWidget):
         if self.rb_ref.isChecked():
             self.sp_lo.setValue(R.band[0]); self.sp_hi.setValue(R.band[1])
         self._fill_table()
-        for b in (self.btn_3d, self.btn_prof, self.btn_ngl, self.btn_export):
+        for b in (self.btn_prof, self.btn_ngl, self.btn_export):
             b.setEnabled(True)
         self._draw_context()
 
@@ -214,7 +214,7 @@ class SearchTab(QtWidgets.QWidget):
         cols = ["root_id", "hit", "cls", "any_type", "field_span_um", "frac_in_band", "median", "peak", "q10", "q90",
                 "covered", "n_points", "square_hits"]
         T = T[[c for c in cols if c in T]].round(3).copy()
-        T.insert(0, "3D", ~T.root_id.isin(self.hidden))
+        T.insert(0, "3D", T.root_id.isin(self.selected))
         self.model.set(T)
         self.tfilter.refresh()
 
@@ -233,48 +233,82 @@ class SearchTab(QtWidgets.QWidget):
             v.add_lines(name, np.column_stack([sq, off + dd * (on - off)]), col, group="square", width=4)
         v.reset_view()
 
-    def show_3d(self):
-        hits = self.R.table[self.R.table.hit]
-        if len(hits) == 0:
-            QtWidgets.QMessageBox.information(self, "No hits", "No cells meet the criteria. Relax them and search again.")
+    def show_selected(self):
+        """Load the ticked cells that are not in 3D yet, then show the ticked ones and hide the rest."""
+        if self.R is None:
+            return
+        ids = sorted(self.selected)
+        if not ids:
+            QtWidgets.QMessageBox.information(self, "Nothing selected", "Tick the cells to show in the table's 3D column.")
+            self._sync_visibility()
+            return
+        if len(ids) > 150 and QtWidgets.QMessageBox.question(
+                self, "Many cells", f"Show {len(ids)} cells in 3D? This can take a while and use a lot of memory.") \
+                != QtWidgets.QMessageBox.Yes:
+            return
+        need = [r for r in ids if f"h:{r}" not in self.viewer.items]
+        if not need:
+            self._sync_visibility()
             return
         s = self.ctx.settings
-        ids = list(hits.root_id[:60])
 
         def job(log, progress, cancelled):
-            avail = self.ctx.meshes.ensure(ids, progress=progress, log=log, cancelled=cancelled)
+            avail = self.ctx.meshes.ensure(need, progress=progress, log=log, cancelled=cancelled)
             out = []
-            for k, rid in enumerate(ids):
+            for k, rid in enumerate(need):
                 if cancelled():
                     break
                 if rid in avail:
                     out.append((rid,) + self.ctx.meshes.simplified(rid, max(s.faces_per_cell, 8000)))
-                progress(k + 1, len(ids), "preparing meshes")
+                progress(k + 1, len(need), "preparing meshes")
             return out
 
-        self.btn_3d.setEnabled(False)
-        run_in_thread(self, job, self._add_meshes, self._fail, self._progress, self.log)
+        self.tfilter.b_show.setEnabled(False)
+        run_in_thread(self, job, self._add_meshes, self._fail_show, self._progress, self.log)
+
+    def _fail_show(self, msg):
+        self.tfilter.b_show.setEnabled(True)
+        self._fail(msg)
 
     def _add_meshes(self, out):
-        self.btn_3d.setEnabled(True)
+        self.tfilter.b_show.setEnabled(True)
         info = self.R.table.set_index("root_id")
-        self.viewer.remove_group("hits")
+        first = not any(k.startswith("h:") for k in self.viewer.items)
+        k0 = sum(1 for k in self.viewer.items if k.startswith("h:"))
         for k, (rid, vv, ff) in enumerate(out):
             r = info.loc[rid]
             lab = (f"{rid} · {r.cls} {'' if pd.isna(r.any_type) else r.any_type} · span {r.field_span_um:.0f} µm · "
                    f"{r.frac_in_band:.0%} in layer")
-            self.viewer.add_mesh(f"h:{rid}", self.R.frame.to_uvw(vv), ff, STORE.cycle(k), group="hits", label=lab)
-            if rid in self.hidden:
-                self.viewer.set_visible(f"h:{rid}", False)
-        self.viewer.reset_view()
-        self.log(f"showing {len(out)} hits in 3D")
+            self.viewer.add_mesh(f"h:{rid}", self.R.frame.to_uvw(vv), ff, STORE.cycle(k0 + k), group="hits", label=lab)
+        self._sync_visibility()
+        if first:
+            self.viewer.reset_view()
+        self.log(f"3D: {len(self.selected)} selected cells shown ({len(out)} loaded now)")
+
+    def _sync_visibility(self):
+        for key in [k for k in self.viewer.items if k.startswith("h:")]:
+            self.viewer.set_visible(key, int(key[2:]) in self.selected)
+        self.viewer.render()
 
     def _row_visible(self, rid, on):
-        """The table's 3D tick box: show or hide that cell (once 'Show hits in 3D' has loaded it)."""
+        """The table's 3D tick box: select the cell; shows / hides it at once if it is already in 3D."""
         rid = int(rid)
-        (self.hidden.discard if on else self.hidden.add)(rid)
+        (self.selected.add if on else self.selected.discard)(rid)
         self.viewer.set_visible(f"h:{rid}", on)
         self.viewer.render()
+
+    def _hidden_in_3d(self, key, on):
+        if key.startswith("h:") and not on:
+            rid = int(key[2:])
+            self.selected.discard(rid)
+            self.model.set_checked_key(rid, False)
+            self.tfilter.update_count()
+
+    def _color_cell(self, rid):
+        if f"h:{rid}" not in self.viewer.items:
+            QtWidgets.QMessageBox.information(self, "Not in 3D", "Tick the cell and click 'Show selected in 3D' first.")
+            return
+        self.viewer.pick_color(f"h:{rid}", f"Colour of {rid}")
 
     def open_ngl(self):
         T = self.R.table

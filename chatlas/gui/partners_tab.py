@@ -120,9 +120,12 @@ class PartnersTab(QtWidgets.QWidget):
         right.addWidget(self.viewer)
         self.table, self.model = make_table()
         self.model.check_col = "3D"
-        self.tfilter = TableFilter(self.model, "class", "best_type")
+        self.tfilter = TableFilter(self.model, "class", "best_type", show_selected=self.show_selected)
         self.hidden = set()                      # partner cells unticked in the table's 3D column
         self.model.checkToggled.connect(self._row_visible)
+        self.table.color_handler = lambda rid: self._color_cell(rid)
+        self.viewer.visibilityChanged.connect(self._hidden_in_3d)
+        self.viewer.menu_extra = self._mesh_menu_extra
         box = QtWidgets.QWidget(); vb = QtWidgets.QVBoxLayout(box); vb.setContentsMargins(0, 0, 0, 0)
         vb.addWidget(self.tfilter); vb.addWidget(self.table)
         right.addWidget(box)
@@ -197,6 +200,7 @@ class PartnersTab(QtWidgets.QWidget):
 
     def on_fail(self, msg):
         self.btn_run.setEnabled(True); self.btn_cancel.setEnabled(False)
+        self.btn_meshes.setEnabled(True); self.tfilter.b_show.setEnabled(True)
         self.prog.setMaximum(1); self.prog.setValue(0); self.prog_lbl.setText("failed")
         self.log("ERROR: " + msg.splitlines()[0])
         QtWidgets.QMessageBox.critical(self, "Analysis failed", msg[:3000])
@@ -284,6 +288,34 @@ class PartnersTab(QtWidgets.QWidget):
         self.viewer.set_visible(f"p:{rid}", on and type_on)
         self.viewer.render()
 
+    def _hidden_in_3d(self, key, on):
+        if key.startswith("p:") and not on:
+            rid = int(key[2:])
+            self.hidden.add(rid)
+            self.model.set_checked_key(rid, False)
+            self.tfilter.update_count()
+
+    def _color_cell(self, rid):
+        if f"p:{rid}" not in self.viewer.items:
+            QtWidgets.QMessageBox.information(self, "Not in 3D", "Tick the cell and click 'Show selected in 3D' first.")
+            return
+        self.viewer.pick_color(f"p:{rid}", f"Colour of {rid}")
+
+    def _mesh_menu_extra(self, key):
+        """Extra 3D right-click entries: recolour the whole type of a partner cell."""
+        if not key.startswith("p:") or self.R is None:
+            return []
+        t = self.R.partners.set_index("root_id").best_type.get(int(key[2:]))
+        if t is None:
+            return []
+
+        def recolor_type():
+            c = QtWidgets.QColorDialog.getColor(QtGui.QColor(self.colors.get(t, "#cccccc")), self, f"Colour of {t}")
+            if c.isValid():
+                STORE.set_type(t, c.name())
+                self.recolor_type(t)
+        return [(f"Change colour of all {t}…", recolor_type)]
+
     def _type_menu(self, pos):
         it = self.types.itemAt(pos)
         if it is None:
@@ -366,9 +398,38 @@ class PartnersTab(QtWidgets.QWidget):
             self.log("partner meshes for the checked types are already shown")
             return
         P = self.R.partners[self.R.partners.best_type.isin(types)]
+        P = P[~P.root_id.map(lambda r: f"p:{r}" in self.viewer.items)]
         if len(P) > 300 and QtWidgets.QMessageBox.question(
                 self, "Many meshes", f"{len(P)} partner meshes — this can take a while the first time. Continue?") != QtWidgets.QMessageBox.Yes:
             return
+        self._load_rows(P, types)
+
+    def show_selected(self):
+        """Load the partner cells ticked in the table (not yet in 3D) and show exactly the ticked ones."""
+        if self.R is None:
+            return
+        sel = set(int(r) for r in self.model.checked_keys())
+        if not sel:
+            QtWidgets.QMessageBox.information(self, "Nothing selected", "Tick the cells to show in the table's 3D column.")
+        # the types of the selected cells must be ticked in the type list for them to be visible
+        sel_types = set(self.R.partners[self.R.partners.root_id.isin(sel)].best_type)
+        self.types.blockSignals(True)
+        for i in range(self.types.count()):
+            it = self.types.item(i)
+            if it.data(QtCore.Qt.UserRole) in sel_types:
+                it.setCheckState(QtCore.Qt.Checked)
+        self.types.blockSignals(False)
+        P = self.R.partners[self.R.partners.root_id.isin(sel)]
+        P = P[~P.root_id.map(lambda r: f"p:{r}" in self.viewer.items)]
+        if len(P) > 300 and QtWidgets.QMessageBox.question(
+                self, "Many meshes", f"{len(P)} partner meshes — this can take a while the first time. Continue?") != QtWidgets.QMessageBox.Yes:
+            return
+        if len(P):
+            self._load_rows(P, [])
+        else:
+            self._apply_visibility()
+
+    def _load_rows(self, P, types):
         s = self.ctx.settings
 
         def job(log, progress, cancelled):
@@ -384,6 +445,7 @@ class PartnersTab(QtWidgets.QWidget):
             return out
 
         self.btn_meshes.setEnabled(False)
+        self.tfilter.b_show.setEnabled(False)
         run_in_thread(self, job, lambda out: self._add_partner_meshes(out, types), self.on_fail, self.on_progress, self.log)
 
     def _add_partner_meshes(self, out, types):
@@ -393,6 +455,7 @@ class PartnersTab(QtWidgets.QWidget):
                                  label=f"{t} · {cls.get(rid, '')} · {rid} · {n} annotations")
         self.loaded_partner_types |= set(types)
         self.btn_meshes.setEnabled(True)
+        self.tfilter.b_show.setEnabled(True)
         self._apply_visibility()
         self.viewer.render()
         self.log(f"added {len(out)} partner meshes")
