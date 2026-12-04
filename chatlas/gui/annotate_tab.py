@@ -115,6 +115,9 @@ class AnnotateTab(QtWidgets.QWidget):
         split.addWidget(right)
         split.setSizes([430, 1100])
 
+        last = QtCore.QSettings("ChATlas", "ChATlas").value("annotate/last_target", "")
+        if last:
+            self.ed_id.setText(str(last))            # the cell annotated last time
         self.btn_load.clicked.connect(self.load_cell)
         self.btn_resume.clicked.connect(self.resume)
         self.btn_ngl.clicked.connect(self.open_ngl)
@@ -184,6 +187,8 @@ class AnnotateTab(QtWidgets.QWidget):
                                       radius_um=self.sp_radius.value(), depth_sections=self.sp_depth.value())
         self.info = info
         self.path = default_session_path(info["root_id"])
+        self.ed_id.setText(str(info["root_id"]))
+        QtCore.QSettings("ChATlas", "ChATlas").setValue("annotate/last_target", str(info["root_id"]))
         self._restore = None
         if restore is None and os.path.exists(self.path):
             if QtWidgets.QMessageBox.question(self, "Earlier session",
