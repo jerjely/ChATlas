@@ -57,6 +57,7 @@ class MainWindow(QtWidgets.QMainWindow):
         from .gui.celltype_tab import CellTypeTab
         from .gui.partners_tab import PartnersTab
         from .gui.search_tab import SearchTab
+        from .gui.annotate_tab import AnnotateTab
         from .gui.cell_tab import CellTab
         from .gui.settings_tab import SettingsTab
         self.ctx = Ctx()
@@ -78,11 +79,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.celltypes = CellTypeTab(self.ctx, self.log)
         self.search = SearchTab(self.ctx, self.log)
         self.cellview = CellTab(self.ctx, self.log)
+        self.annotate = AnnotateTab(self.ctx, self.log)
         self.settings_tab = SettingsTab(self.ctx, self.log)
         tabs.addTab(self.partners, "  Synapse partners  ")
         tabs.addTab(self.celltypes, "  Cell types  ")
         tabs.addTab(self.search, "  Stratification search  ")
         tabs.addTab(self.cellview, "  Cell viewer  ")
+        tabs.addTab(self.annotate, "  Annotate synapses  ")
+        self.annotate.open_in_partners.connect(lambda p: (tabs.setCurrentWidget(self.partners), self.partners.load_state(p)))
         tabs.addTab(self.settings_tab, "  Settings  ")
         self.settings_tab.colors_changed.connect(self._recolor)
         split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
@@ -115,9 +119,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
 
+    def closeEvent(self, e):
+        try:
+            self.annotate.shutdown()                 # save an unsaved annotation session
+        except Exception:
+            pass
+        super().closeEvent(e)
+
     def _recolor(self):
         """Colours changed in Settings: update the open 3D views (graphs use the new colours when next drawn)."""
-        for tab in (self.partners, self.cellview):
+        for tab in (self.partners, self.cellview, self.annotate):
             try:
                 tab.recolor_all()
             except Exception as e:  # never let a colour change break the app

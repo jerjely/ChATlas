@@ -87,6 +87,28 @@ class Viewer3D(QtWidgets.QWidget):
             self._register(key, actor, group, label, None)
         return actor
 
+    def add_mesh_rgb(self, key, verts, faces, rgb, group="default", label="", render=False):
+        """A mesh coloured per vertex (rgb: N×3 uint8); update the colours later with update_rgb()."""
+        mesh = pv.PolyData(np.asarray(verts, float), faces_to_pv(faces))
+        mesh.point_data["rgb"] = np.asarray(rgb, np.uint8)
+        actor = self.plotter.add_mesh(mesh, scalars="rgb", rgb=True, smooth_shading=True, name=str(key), render=render,
+                                      pickable=True, specular=0.3, ambient=0.15, show_scalar_bar=False)
+        self._register(key, actor, group, label, None)
+        return actor
+
+    def update_rgb(self, key, rgb, render=True):
+        it = self.items.get(key)
+        if it is None:
+            return
+        ds = it["actor"].GetMapper().GetInput()
+        arr = ds.GetPointData().GetArray("rgb")
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+        vtk_to_numpy(arr)[:] = np.asarray(rgb, np.uint8)
+        arr.Modified()
+        ds.Modified()
+        if render:
+            self.plotter.render()
+
     def add_points(self, key, pts, color, group="default", labels=None, size=8, render=False):
         pts = np.asarray(pts, float)
         if len(pts) == 0:

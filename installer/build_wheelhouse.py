@@ -12,7 +12,7 @@ import sys
 import tempfile
 import zipfile
 
-PIP_PACKAGES = ["caveclient", "cloud-volume", "crackle-codec", "compresso", "fastremap", "fast-simplification"]
+PIP_PACKAGES = ["caveclient", "cloud-volume", "crackle-codec", "compresso", "fastremap", "fast-simplification", "neuroglancer"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 

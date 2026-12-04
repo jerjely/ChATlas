@@ -72,6 +72,15 @@ Clicking a table row copies the root ID and centres the view on that partner.
 3. **Show cells** – meshes of all cells of that type with soma in the region, optional ChAT surfaces and somata of all labelled cells nearby (hover for class/type/ID).
 4. **Stratification & mosaic** – per-cell depth profiles, outlines at the main stratification depth (mosaic) and depth vs size; the table gains the measurements.
 
+## Annotate synapses
+
+Annotate the synapses of one cell in Neuroglancer while ChATlas tracks your progress on the cell's 3D mesh.
+
+1. **Load cell**: paste the root ID (outdated IDs are updated). An earlier session for the same cell can be continued.
+2. **Open Neuroglancer**: ChATlas starts its own Neuroglancer in your browser with the EM at full resolution, the target cell and an empty `synapses` layer (log in when it asks, as on the CAVE sites). Choose **inputs** or **outputs**; for each synapse, **Ctrl+click** on the partner, then **Ctrl+click** on the target.
+3. As you scroll through the sections, every part of the cell you have looked at (within the radius around the view centre and the sections above and below) turns coloured on the 3D mesh, with the percentage of the cell checked. Synapses appear as dots (inputs red, outputs blue; yellow if neither end touches the target). **Go to the next unchecked part** moves Neuroglancer there; clicking a synapse in the table jumps to it.
+4. Sessions save automatically (`~/ChATlas/annotation_sessions/`) as Neuroglancer states with each synapse's direction; **Analyse these synapses in Synapse partners** runs the partner analysis on them, with input and output counts per partner.
+
 ## Tables, 3D views and colours
 
 - **Tables** (Synapse partners, Stratification search, Cell types) have a **3D** tick box per cell. **Select all / Select none** act on the rows listed; the filter above the table narrows them by class (BC / AC / RGC / other) and type. **Show selected in 3D** loads the ticked cells and shows exactly those.
@@ -94,7 +103,7 @@ Every tab has an **Open in Neuroglancer** button. It builds a Neuroglancer state
 Installers are built automatically by GitHub Actions (`.github/workflows/build-installers.yml`) from one conda-forge environment (package list in `installer/construct.yaml`): macOS `.pkg` files with conda **constructor**; the Windows `.exe` with **conda-pack** + **Inno Setup** (`installer/chatlas.iss`), which upgrades in place. The Windows build is test-installed twice (fresh install, then an upgrade over it) before it is published.
 
 1. Set the new version in `chatlas/__init__.py` and `pyproject.toml`.
-2. Commit, then tag and push: `git tag v1.7.9 && git push origin v1.7.9` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
+2. Commit, then tag and push: `git tag v1.8.0 && git push origin v1.8.0` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
 3. About 20–30 minutes later the release appears under **Releases** with the three installers attached.
 
 The workflow can also be started by hand from the **Actions** tab (installers are then kept as workflow artifacts for one day).

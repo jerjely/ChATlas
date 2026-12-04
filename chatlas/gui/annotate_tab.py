@@ -1,0 +1,432 @@
+"""Tab: annotate the synapses of one cell in Neuroglancer, with live progress on the cell's 3D mesh."""
+import os
+import re
+import time
+
+import numpy as np
+import pandas as pd
+from qtpy import QtCore, QtGui, QtWidgets
+
+from ..core.annotate import AnnotationSession, default_session_path, load_session_file, lines_from_state
+from ..core.ngl import image_source, segmentation_source
+from .colors import STORE
+from .common import hrow, make_table, run_in_thread
+from .viewer import Viewer3D
+
+UNCHECKED = "#59616e"
+INPUT_COLOR, OUTPUT_COLOR, PROBLEM_COLOR = "#ff3b6b", "#3aa0ff", "#ffcc00"
+
+
+def _rgb(hexcol):
+    c = QtGui.QColor(hexcol)
+    return np.array([c.red(), c.green(), c.blue()], np.uint8)
+
+
+class AnnotateTab(QtWidgets.QWidget):
+    open_in_partners = QtCore.Signal(str)        # path of a saved session -> Synapse partners
+
+    def __init__(self, ctx, log, parent=None):
+        super().__init__(parent)
+        self.ctx, self.log = ctx, log
+        self.sess = None          # AnnotationSession
+        self.ngl = None           # LiveNeuroglancer
+        self.path = None          # autosave file
+        self._restore = None      # (state, session dict) waiting for Neuroglancer
+        self._last_pos = None
+        self._last_lines_key = None
+        self._dirty = False
+        self._last_save = 0.0
+        self._recolor_due = False
+        self._build()
+        self.timer = QtCore.QTimer(self)
+        self.timer.setInterval(250)
+        self.timer.timeout.connect(self._poll)
+
+    # ------------------------------------------------------------------ layout
+    def _build(self):
+        split = QtWidgets.QSplitter(QtCore.Qt.Horizontal, self)
+        QtWidgets.QHBoxLayout(self).addWidget(split)
+        left = QtWidgets.QWidget()
+        L = QtWidgets.QVBoxLayout(left)
+
+        g1 = QtWidgets.QGroupBox("1 · Target cell")
+        v1 = QtWidgets.QVBoxLayout(g1)
+        self.ed_id = QtWidgets.QLineEdit(); self.ed_id.setPlaceholderText("root ID of the cell to annotate")
+        self.btn_load = QtWidgets.QPushButton("Load cell"); self.btn_load.setObjectName("primary")
+        self.btn_resume = QtWidgets.QPushButton("Resume a session…")
+        self.btn_resume.setToolTip("Open a saved annotation session (progress and synapses) and carry on")
+        self.prog = QtWidgets.QProgressBar(); self.prog_lbl = QtWidgets.QLabel("")
+        self.lbl_cell = QtWidgets.QLabel("no cell loaded"); self.lbl_cell.setWordWrap(True)
+        for w in (self.ed_id, hrow(self.btn_load, self.btn_resume), self.prog, self.prog_lbl, self.lbl_cell):
+            v1.addWidget(w)
+        L.addWidget(g1)
+
+        g2 = QtWidgets.QGroupBox("2 · Annotate in Neuroglancer")
+        v2 = QtWidgets.QVBoxLayout(g2)
+        self.btn_ngl = QtWidgets.QPushButton("Open Neuroglancer"); self.btn_ngl.setEnabled(False)
+        self.btn_ngl.setToolTip("Starts a Neuroglancer that ChATlas reads live and opens it in your browser")
+        self.rb_in = QtWidgets.QRadioButton("synapses onto the target (inputs)")
+        self.rb_out = QtWidgets.QRadioButton("synapses from the target (outputs)")
+        self.rb_in.setChecked(True)
+        how = QtWidgets.QLabel(
+            "Scroll through the sections along the cell. For each synapse: <b>Ctrl+click</b> on the partner, then "
+            "<b>Ctrl+click</b> on the target (a line). New lines get the direction chosen above. "
+            "Everything you have looked at turns coloured on the cell here.")
+        how.setWordWrap(True)
+        self.lbl_link = QtWidgets.QLabel("Neuroglancer not running"); self.lbl_link.setWordWrap(True)
+        for w in (self.btn_ngl, self.rb_in, self.rb_out, how, self.lbl_link):
+            v2.addWidget(w)
+        L.addWidget(g2)
+
+        g3 = QtWidgets.QGroupBox("3 · Progress")
+        v3 = QtWidgets.QVBoxLayout(g3)
+        self.bar = QtWidgets.QProgressBar(); self.bar.setRange(0, 1000); self.bar.setFormat("%p% of the cell checked")
+        self.sp_radius = QtWidgets.QDoubleSpinBox(); self.sp_radius.setRange(0.5, 50); self.sp_radius.setValue(4.0)
+        self.sp_radius.setSuffix(" µm"); self.sp_radius.setToolTip("Around the view centre, in the section plane, counts as checked")
+        self.sp_depth = QtWidgets.QSpinBox(); self.sp_depth.setRange(0, 25); self.sp_depth.setValue(2)
+        self.sp_depth.setSuffix(" sections"); self.sp_depth.setToolTip("Sections above and below the current one that count as checked")
+        self.btn_next = QtWidgets.QPushButton("Go to the next unchecked part"); self.btn_next.setEnabled(False)
+        self.btn_reset = QtWidgets.QPushButton("Reset progress"); self.btn_reset.setEnabled(False)
+        self.lbl_counts = QtWidgets.QLabel("")
+        for w in (self.bar, hrow("checked around the view:", self.sp_radius, self.sp_depth), hrow(self.btn_next, self.btn_reset),
+                  self.lbl_counts):
+            v3.addWidget(w)
+        L.addWidget(g3)
+
+        g4 = QtWidgets.QGroupBox("4 · Session")
+        v4 = QtWidgets.QVBoxLayout(g4)
+        self.lbl_save = QtWidgets.QLabel("saved automatically"); self.lbl_save.setWordWrap(True)
+        self.btn_save_as = QtWidgets.QPushButton("Save a copy…"); self.btn_save_as.setEnabled(False)
+        self.btn_partners = QtWidgets.QPushButton("Analyse these synapses in Synapse partners"); self.btn_partners.setEnabled(False)
+        for w in (self.lbl_save, self.btn_save_as, self.btn_partners):
+            v4.addWidget(w)
+        L.addWidget(g4)
+        L.addStretch(1)
+
+        scroll = QtWidgets.QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(left); scroll.setMinimumWidth(430)
+        split.addWidget(scroll)
+        right = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        self.viewer = Viewer3D()
+        right.addWidget(self.viewer)
+        self.table, self.model = make_table()
+        right.addWidget(self.table)
+        right.setSizes([650, 230])
+        split.addWidget(right)
+        split.setSizes([430, 1100])
+
+        self.btn_load.clicked.connect(self.load_cell)
+        self.btn_resume.clicked.connect(self.resume)
+        self.btn_ngl.clicked.connect(self.open_ngl)
+        self.rb_in.toggled.connect(self._mode_changed)
+        self.btn_next.clicked.connect(self.next_unchecked)
+        self.btn_reset.clicked.connect(self.reset_progress)
+        self.btn_save_as.clicked.connect(self.save_as)
+        self.btn_partners.clicked.connect(self.to_partners)
+        self.sp_radius.valueChanged.connect(self._params_changed)
+        self.sp_depth.valueChanged.connect(self._params_changed)
+        self.table.clicked.connect(self._row_clicked)
+
+    # ------------------------------------------------------------------ load the target
+    def load_cell(self, _=False, root=None, restore=None):
+        txt = root if root is not None else self.ed_id.text()
+        m = re.search(r"\d{6,}", str(txt))
+        if not m:
+            QtWidgets.QMessageBox.information(self, "Target cell", "Paste the root ID of the cell to annotate.")
+            return
+        rid = int(m.group(0))
+        s, cave, meshes = self.ctx.settings, self.ctx.cave, self.ctx.meshes
+        faces = max(int(getattr(s, "faces_target", 80000) or 80000), 40000)
+
+        def job(log, progress, cancelled):
+            progress(0, 0, "checking the root ID")
+            try:
+                cur, frac = cave.current_root(rid)
+            except Exception as e:
+                log(f"{rid}: could not check the ID ({e}); using it as given")
+                cur, frac = rid, np.nan
+            if cur != rid:
+                log(f"{rid} is outdated -> current {cur} ({frac:.0%} of the old cell)")
+            progress(0, 0, "loading the cell-type tables")
+            labels = cave.labels()
+            row = labels[labels.root_id == cur]
+            soma = row[["x", "y", "z"]].iloc[0].to_numpy(float) if len(row) and row[["x", "y", "z"]].iloc[0].notna().all() else None
+            info = dict(root_id=cur, requested=rid, cls=row.cls.iloc[0] if len(row) else "not in tables",
+                        type=row.any_type.iloc[0] if len(row) and pd.notna(row.any_type.iloc[0]) else None, soma_vox=soma)
+            progress(0, 0, "downloading the mesh")
+            avail = meshes.ensure([cur], log=log, progress=progress, cancelled=cancelled)
+            if cur not in avail:
+                raise RuntimeError(f"no mesh available for {cur}")
+            vv, ff = meshes.simplified(cur, faces)
+            progress(0, 0, "sampling the cell surface")
+            surf = meshes.sample(cur, 25.0, max_n=1_500_000)     # µm points on the full-resolution mesh
+            return info, vv, ff, surf
+
+        self.btn_load.setEnabled(False)
+        run_in_thread(self, job, lambda out: self._loaded(out, restore), self._fail, self._progress, self.log)
+
+    def _loaded(self, out, restore=None):
+        self.btn_load.setEnabled(True)
+        info, vv, ff, surf = out
+        s = self.ctx.settings
+        vox = np.asarray(s.voxel_nm, float)
+        soma_um = info["soma_vox"] * vox / 1000 if info["soma_vox"] is not None else None
+        self.sess = AnnotationSession(info["root_id"], vv, ff, vox_nm=vox, soma_um=soma_um, surface_pts=surf,
+                                      radius_um=self.sp_radius.value(), depth_sections=self.sp_depth.value())
+        self.info = info
+        self.path = default_session_path(info["root_id"])
+        self._restore = None
+        if restore is None and os.path.exists(self.path):
+            if QtWidgets.QMessageBox.question(self, "Earlier session",
+                                              f"There is a saved session for {info['root_id']}. Continue it?") == QtWidgets.QMessageBox.Yes:
+                restore = load_session_file(self.path)
+        if restore is not None:
+            st, sess = restore
+            if sess:
+                ok = self.sess.apply_session_json(sess)
+                self.sp_radius.setValue(self.sess.radius_um); self.sp_depth.setValue(self.sess.depth_sections)
+                (self.rb_in if self.sess.mode == "inputs" else self.rb_out).setChecked(True)
+                self.log("session restored" + ("" if ok else " (the mesh changed since, so progress starts again)"))
+            self._restore = st
+            self.sess.classify([(i, a, b) for i, a, b in lines_from_state(st)])
+        self.lbl_cell.setText(f"<b>{info['root_id']}</b> · {info['cls']} {info['type'] or ''}"
+                              + ("" if soma_um is not None else "<br>no soma in the tables: progress starts from the cell's middle"))
+        v = self.viewer
+        v.clear()
+        v.add_mesh_rgb("target", vv, ff, self._colors(), group="target", label=f"target {info['root_id']}")
+        if soma_um is not None:
+            v.add_points("soma", soma_um[None, :], STORE.get("target"), group="soma", labels=["soma"], size=16)
+        v.reset_view()
+        self._refresh_synapses()
+        self._update_progress()
+        for b in (self.btn_ngl, self.btn_next, self.btn_reset, self.btn_save_as, self.btn_partners):
+            b.setEnabled(True)
+        self.log(f"annotation target {info['root_id']} loaded ({len(vv):,} vertices); next: Open Neuroglancer")
+
+    def resume(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Resume an annotation session",
+                                                        os.path.dirname(default_session_path(0)), "Session (*.json)")
+        if not path:
+            return
+        try:
+            st, sess = load_session_file(path)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, "Resume", f"Could not read {path}:\n{e}")
+            return
+        if not sess:
+            QtWidgets.QMessageBox.information(self, "Resume", "This file is a Neuroglancer state without a ChATlas session; "
+                                              "its synapse lines will be loaded, progress starts at zero.")
+        target = (sess or {}).get("target")
+        if not target:
+            segs = [str(x).lstrip("!") for l in st.get("layers", []) if l.get("type") == "segmentation" for x in l.get("segments", [])]
+            target = segs[0] if segs else self.ed_id.text()
+        self.ed_id.setText(str(target))
+        self.load_cell(root=str(target), restore=(st, sess))
+
+    # ------------------------------------------------------------------ Neuroglancer
+    def open_ngl(self):
+        if self.sess is None:
+            return
+        try:
+            from ..core.nglive import LiveNeuroglancer
+            if self.ngl is None:
+                self.ngl = LiveNeuroglancer()
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, "Neuroglancer", f"Could not start Neuroglancer:\n{e}")
+            return
+        s = self.ctx.settings
+        try:
+            img, seg = image_source(self.ctx.cave), segmentation_source(self.ctx.cave)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, "Neuroglancer", f"Could not get the dataset's image source:\n{e}")
+            return
+        start = self.info["soma_vox"] if self.info["soma_vox"] is not None else self.sess.um_to_vox(self.sess.verts.mean(0))
+        anns = []
+        if self._restore is not None:
+            for layer in self._restore.get("layers", []):
+                if layer.get("name") == "synapses":
+                    anns = [a for a in layer.get("annotations", []) if a.get("type") == "line"]
+            pos = self._restore.get("position")
+            if pos:
+                start = pos
+        self.ngl.setup(img, seg, self.sess.target, start, vox_nm=s.voxel_nm, annotations=anns)
+        self.ngl.open_browser()
+        self._last_pos = None
+        self._last_lines_key = None
+        self.timer.start()
+        self.lbl_link.setText(f"Neuroglancer running: <a href='{self.ngl.url}'>{self.ngl.url}</a> (opened in your browser)")
+        self.lbl_link.setOpenExternalLinks(True)
+        self.log(f"Neuroglancer opened at {self.ngl.url}. If the cell does not appear, log in when Neuroglancer asks.")
+
+    def _poll(self):
+        if self.ngl is None or self.sess is None:
+            return
+        try:
+            pos, lines, st = self.ngl.read()
+        except Exception:
+            return
+        changed = False
+        path = self.ngl.take_positions()
+        if pos is not None and (not path or np.any(np.abs(path[-1] - pos) > 1e-3)):
+            path.append(pos)
+        if path and (self._last_pos is None or np.any(np.abs(path[-1] - self._last_pos) > 1e-3) or len(path) > 1):
+            self._last_pos = path[-1]
+            if self.sess.update_path(path):
+                self._recolor_due = True
+                changed = True
+            self.viewer.mark(self.sess.vox_to_um(path[-1]), color="#ffffff", key="__here__")
+        key = tuple((i, tuple(np.round(a, 1)), tuple(np.round(b, 1))) for i, a, b in lines)
+        if key != self._last_lines_key:
+            self._last_lines_key = key
+            self.sess.classify(lines)
+            self._refresh_synapses()
+            changed = True
+        if self._recolor_due:
+            self._recolor_due = False
+            self.viewer.update_rgb("target", self._colors())
+            self._update_progress()
+        if changed:
+            self._dirty = True
+        if self._dirty and time.time() - self._last_save > 3:
+            self._autosave(st)
+
+    # ------------------------------------------------------------------ progress
+    def _colors(self):
+        rgb = np.tile(_rgb(UNCHECKED), (len(self.sess.verts), 1))
+        rgb[self.sess.checked] = _rgb(STORE.get("target"))
+        return rgb
+
+    def _update_progress(self):
+        self.bar.setValue(int(round(self.sess.fraction_checked() * 1000)))
+        n_in, n_out, n_bad = self.sess.counts()
+        self.lbl_counts.setText(f"{n_in} inputs · {n_out} outputs" + (f" · <span style='color:{PROBLEM_COLOR}'>{n_bad} need a look</span>"
+                                                                     if n_bad else ""))
+
+    def _params_changed(self):
+        if self.sess is not None:
+            self.sess.radius_um = self.sp_radius.value()
+            self.sess.depth_sections = self.sp_depth.value()
+
+    def _mode_changed(self):
+        if self.sess is not None:
+            self.sess.mode = "inputs" if self.rb_in.isChecked() else "outputs"
+            self.log(f"new synapses are now {'inputs to' if self.sess.mode == 'inputs' else 'outputs from'} the target")
+
+    def next_unchecked(self):
+        if self.sess is None:
+            return
+        p = self.sess.next_unchecked()
+        if p is None:
+            QtWidgets.QMessageBox.information(self, "Progress", "The whole cell has been checked.")
+            return
+        self.viewer.mark(p, color="#ffcc00", key="__next__")
+        if self.ngl is not None:
+            self.ngl.go_to(self.sess.um_to_vox(p))
+        else:
+            self.log(f"next unchecked part at {np.round(self.sess.um_to_vox(p)).astype(int).tolist()} (voxels)")
+
+    def reset_progress(self):
+        if self.sess is None or QtWidgets.QMessageBox.question(self, "Reset progress",
+                                                                "Mark the whole cell as unchecked again? Synapses are kept.") \
+                != QtWidgets.QMessageBox.Yes:
+            return
+        self.sess.reset_progress()
+        self.viewer.update_rgb("target", self._colors())
+        self._update_progress()
+        self._dirty = True
+
+    # ------------------------------------------------------------------ synapses
+    def _refresh_synapses(self):
+        S = self.sess.synapses
+        v = self.viewer
+        for g in ("syn_in", "syn_out", "syn_bad"):
+            v.remove_group(g)
+        groups = {"input": ("syn_in", INPUT_COLOR), "output": ("syn_out", OUTPUT_COLOR)}
+        for d, (g, col) in groups.items():
+            pts = [x["site_um"] for x in S if x["direction"] == d and x["target_end"] not in ("none",)]
+            labs = [f"{d} {x['id'][:8]} · {x['dist_soma_um']:.0f} µm from soma" for x in S if x["direction"] == d and x["target_end"] != "none"]
+            if pts:
+                v.add_points(g, np.array(pts), col, group=g, labels=labs, size=11)
+        bad = [x["site_um"] for x in S if x["target_end"] == "none"]
+        if bad:
+            v.add_points("syn_bad", np.array(bad), PROBLEM_COLOR, group="syn_bad",
+                         labels=["neither end touches the target"] * len(bad), size=11)
+        v.render()
+        rows = [dict(id=x["id"][:12], direction=x["direction"],
+                     on_target={"A": "partner→target", "B": "partner→target", "both": "both ends on target",
+                                "none": "neither end on target"}[x["target_end"]],
+                     dist_soma_um=round(x["dist_soma_um"], 1),
+                     x=int(round(x["a_vox"][0])), y=int(round(x["a_vox"][1])), z=int(round(x["a_vox"][2])), _full=x["id"])
+                for x in S]
+        df = pd.DataFrame(rows, columns=["id", "direction", "on_target", "dist_soma_um", "x", "y", "z", "_full"])
+        self._syn_ids = list(df["_full"])
+        self.model.set(df.drop(columns="_full"))
+        self._update_progress()
+
+    def _row_clicked(self, idx):
+        if self.sess is None or idx.row() >= len(self._syn_ids):
+            return
+        sid = self._syn_ids[idx.row()]
+        x = next((s for s in self.sess.synapses if s["id"] == sid), None)
+        if x is None:
+            return
+        self.viewer.mark(x["site_um"], color="#ffffff", key="__pick__")
+        if self.ngl is not None:
+            self.ngl.go_to(self.sess.um_to_vox(x["site_um"]))
+
+    # ------------------------------------------------------------------ saving
+    def _state_for_save(self, st=None):
+        if self.ngl is not None:
+            return (st or self.ngl.viewer.state).to_json()
+        if self._restore is not None:
+            return self._restore
+        return {"dimensions": {a: [float(n) * 1e-9, "m"] for a, n in zip("xyz", self.ctx.settings.voxel_nm)},
+                "layers": [{"type": "segmentation", "name": "cells", "segments": [str(self.sess.target)]},
+                           {"type": "annotation", "name": "synapses", "annotations": []}]}
+
+    def _autosave(self, st=None):
+        if self.sess is None or self.path is None:
+            return
+        try:
+            self.sess.save(self.path, self._state_for_save(st))
+            self._dirty = False
+            self._last_save = time.time()
+            self.lbl_save.setText(f"saved automatically · {time.strftime('%H:%M:%S')}<br><small>{self.path}</small>")
+        except Exception as e:
+            self.lbl_save.setText(f"<span style='color:{PROBLEM_COLOR}'>autosave failed: {e}</span>")
+
+    def save_as(self):
+        if self.sess is None:
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save the session", self.path or "", "Session (*.json)")
+        if path:
+            self.sess.save(path, self._state_for_save())
+            self.log(f"session saved to {path}")
+
+    def to_partners(self):
+        if self.sess is None:
+            return
+        self._autosave()
+        if not self.sess.synapses:
+            QtWidgets.QMessageBox.information(self, "No synapses", "Annotate some synapses first.")
+            return
+        self.open_in_partners.emit(self.path)
+
+    # ------------------------------------------------------------------ misc
+    def _progress(self, i, n, msg):
+        self.prog.setMaximum(n if n > 0 else 0); self.prog.setValue(i); self.prog_lbl.setText(msg)
+
+    def _fail(self, msg):
+        self.btn_load.setEnabled(True)
+        self.prog.setMaximum(1); self.prog.setValue(0); self.prog_lbl.setText("failed")
+        self.log("ERROR: " + msg.splitlines()[0])
+        QtWidgets.QMessageBox.critical(self, "Annotate", msg[:3000])
+
+    def recolor_all(self):
+        if self.sess is not None:
+            self.viewer.update_rgb("target", self._colors())
+            self.viewer.set_color("soma", STORE.get("target"))
+
+    def shutdown(self):
+        """Save before the app closes."""
+        if self._dirty:
+            self._autosave()

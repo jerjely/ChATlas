@@ -226,7 +226,7 @@ class PartnersTab(QtWidgets.QWidget):
             it.setForeground(QtGui_color(self.colors[t]))
             self.types.addItem(it)
         self.types.blockSignals(False)
-        cols = ["root_id", "best_type", "class", "source", "n_annotations", "label", "auto_type", "predicted", "p", "median", "term_diam_um", "qc"]
+        cols = ["root_id", "best_type", "class", "source", "n_annotations", "inputs", "outputs", "label", "auto_type", "predicted", "p", "median", "term_diam_um", "qc"]
         T = P[[c for c in cols if c in P]].copy()
         T.insert(0, "3D", True)
         self.hidden = set()

@@ -28,6 +28,7 @@ def parse_state(text):
         if l.get("type") == "segmentation":
             seg_ids += [int(str(x).lstrip("!")) for x in l.get("segments", [])]
     df = pd.DataFrame({"annotation_id": [a.get("id") for a in lines],
+                       "direction": [str(a.get("description") or "").strip().lower() for a in lines],
                        "Ax": [a["pointA"][0] for a in lines], "Ay": [a["pointA"][1] for a in lines], "Az": [a["pointA"][2] for a in lines],
                        "Bx": [a["pointB"][0] for a in lines], "By": [a["pointB"][1] for a in lines], "Bz": [a["pointB"][2] for a in lines]})
     return dict(lines=df, res_nm=res_nm, segments=seg_ids, n_points=len(pts), layer=al.get("name", "annotation"))
@@ -84,6 +85,12 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
     lab = labels
     partners = (ann[ann.partner != 0].groupby("partner")
                 .agg(n_annotations=("partner", "size")).reset_index().rename(columns={"partner": "root_id"}))
+    if "direction" in ann and ann.direction.isin(["input", "output"]).any():
+        # sessions from the Annotate tab record whether each synapse is an input to or an output of the target
+        d = ann[ann.partner != 0].groupby("partner").direction
+        partners["inputs"] = partners.root_id.map(d.apply(lambda x: int((x == "input").sum()))).fillna(0).astype(int)
+        partners["outputs"] = partners.root_id.map(d.apply(lambda x: int((x == "output").sum()))).fillna(0).astype(int)
+        log(f"directions: {int((ann.direction == 'input').sum())} inputs, {int((ann.direction == 'output').sum())} outputs")
     lab_cols = [c for c in ["root_id", "cls", "label", "manual_class", "manual_type", "auto_class", "auto_type", "x", "y", "z"] if c in lab]
     partners = partners.merge(lab[lab_cols], on="root_id", how="left")
     partners["cls"] = partners["cls"].fillna("not in tables")
