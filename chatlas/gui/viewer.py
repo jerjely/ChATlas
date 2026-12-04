@@ -21,6 +21,7 @@ def faces_to_pv(faces):
 class Viewer3D(QtWidgets.QWidget):
     picked = QtCore.Signal(object)          # world position (np.array) of a pick
     colorChanged = QtCore.Signal(str, str)  # key, new colour (picked from the 3D right-click menu)
+    clicked = QtCore.Signal(str, object)    # key, world position of a plain left click (no drag), if click_keys allows it
     visibilityChanged = QtCore.Signal(str, bool)   # key hidden from the 3D right-click menu
 
     def __init__(self, parent=None):
@@ -50,9 +51,12 @@ class Viewer3D(QtWidgets.QWidget):
         if iren is not None:
             iren.add_observer("MouseMoveEvent", self._on_move)
             iren.add_observer("LeftButtonPressEvent", self._on_left)
+            iren.add_observer("LeftButtonReleaseEvent", self._on_left_release)
             iren.add_observer("RightButtonPressEvent", self._on_right_press)
             iren.add_observer("RightButtonReleaseEvent", self._on_right_release)
         self._right_at = None
+        self._left_at = None
+        self.click_keys = None     # None: no click signal; a callable(key) -> bool or a set of keys / prefixes
         self.menu_extra = None     # optional fn(key) -> [(label, callable)] for extra right-click entries
 
     # ------------------------------------------------------------------ content
@@ -244,6 +248,7 @@ class Viewer3D(QtWidgets.QWidget):
         self.plotter.interactor.unsetCursor()
 
     def _on_left(self, obj, event):
+        self._left_at = self.plotter.iren.get_event_position()
         if not self._pick_keys:
             return
         x, y = self.plotter.iren.get_event_position()
@@ -257,6 +262,21 @@ class Viewer3D(QtWidgets.QWidget):
         self.cancel_pick()
         self.mark(pos)
         self.picked.emit(pos)
+
+    def _on_left_release(self, obj, event):
+        """A plain left click (not a rotate-drag) on an item: emit clicked(key, position)."""
+        start, self._left_at = self._left_at, None
+        if self.click_keys is None or start is None or self._pick_keys:
+            return
+        x, y = self.plotter.iren.get_event_position()
+        if abs(x - start[0]) + abs(y - start[1]) > 3:
+            return
+        key = self._key_at(x, y)
+        if key is None:
+            return
+        ok = self.click_keys(key) if callable(self.click_keys) else any(key == k or key.startswith(k) for k in self.click_keys)
+        if ok:
+            self.clicked.emit(key, np.array(self._cell_picker.GetPickPosition()))
 
     # ------------------------------------------------------------------ right-click menu on a mesh
     def _key_at(self, x, y):

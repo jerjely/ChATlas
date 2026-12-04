@@ -222,3 +222,54 @@ def lines_from_state(state_json, layer_name="synapses"):
         if layer.get("name") == layer_name and layer.get("type") == "annotation":
             return [(a.get("id"), a["pointA"], a["pointB"]) for a in layer.get("annotations", []) if a.get("type") == "line"]
     return []
+
+
+class MeshSlicer:
+    """Outline of a mesh in one section plane (z = const), fast enough to redo on every section step:
+    faces are sorted by their lowest z, so only the faces spanning the plane are examined."""
+
+    def __init__(self, verts_um, faces):
+        self.v = np.asarray(verts_um, np.float32)
+        f = np.asarray(faces, np.int64)
+        z = self.v[f][:, :, 2]
+        zmin, zmax = z.min(1), z.max(1)
+        order = np.argsort(zmin, kind="stable")
+        self.f = f[order]
+        self.zmin, self.zmax = zmin[order], zmax[order]
+        self.max_extent = float((zmax - zmin).max()) if len(f) else 0.0
+
+    def section(self, z_um, center_xy=None, radius_um=None, max_segments=6000):
+        """Line segments (M, 2, 3) in µm where the plane z = z_um cuts the mesh (optionally only near center_xy)."""
+        z0 = float(z_um) + 1e-4                          # 0.1 nm: avoid vertices exactly on the plane
+        lo = np.searchsorted(self.zmin, z0 - self.max_extent, side="left")
+        hi = np.searchsorted(self.zmin, z0, side="right")
+        idx = np.arange(lo, hi)
+        idx = idx[self.zmax[idx] >= z0]
+        if not len(idx):
+            return np.zeros((0, 2, 3), np.float32)
+        tri = self.v[self.f[idx]]                        # (n, 3, 3)
+        if center_xy is not None and radius_um is not None:
+            c = tri[:, :, :2].mean(1)
+            near = ((c - np.asarray(center_xy, np.float32)) ** 2).sum(1) <= radius_um ** 2
+            tri = tri[near]
+        if not len(tri):
+            return np.zeros((0, 2, 3), np.float32)
+        tri = tri.astype(np.float64)
+        d = tri[:, :, 2] - z0                            # signed distance of each vertex to the plane
+        pts = []
+        for a, b in ((0, 1), (1, 2), (2, 0)):            # each edge that crosses the plane gives one point
+            cross = (d[:, a] * d[:, b]) < 0
+            t = np.where(cross, d[:, a] / np.where(cross, d[:, a] - d[:, b], 1), 0)
+            p = tri[:, a] + t[:, None] * (tri[:, b] - tri[:, a])
+            pts.append((cross, p))
+        segs = []
+        for (ca, pa), (cb, pb) in ((pts[0], pts[1]), (pts[1], pts[2]), (pts[2], pts[0])):
+            m = ca & cb
+            segs.append(np.stack([pa[m], pb[m]], 1))
+        out = np.concatenate(segs, 0) if segs else np.zeros((0, 2, 3), np.float32)
+        out[:, :, 2] = z_um
+        if len(out) > max_segments:                      # keep the nearest ones
+            c = out[:, :, :2].mean(1)
+            ref = np.asarray(center_xy, np.float32) if center_xy is not None else c.mean(0)
+            out = out[np.argsort(((c - ref) ** 2).sum(1))[:max_segments]]
+        return out

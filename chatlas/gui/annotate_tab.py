@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from qtpy import QtCore, QtGui, QtWidgets
 
-from ..core.annotate import AnnotationSession, default_session_path, load_session_file, lines_from_state
+from ..core.annotate import AnnotationSession, MeshSlicer, default_session_path, load_session_file, lines_from_state
 from ..core.ngl import image_source, segmentation_source
 from .colors import STORE
 from .common import hrow, make_table, run_in_thread
@@ -71,7 +71,8 @@ class AnnotateTab(QtWidgets.QWidget):
         how = QtWidgets.QLabel(
             "Scroll through the sections along the cell. For each synapse: <b>Ctrl+click</b> on the partner, then "
             "<b>Ctrl+click</b> on the target (a line). New lines get the direction chosen above. "
-            "Everything you have looked at turns coloured on the cell here.")
+            "Everything you have looked at turns coloured on the cell here. "
+            "<b>Click the cell in the 3D view</b> to jump there in Neuroglancer.")
         how.setWordWrap(True)
         self.lbl_link = QtWidgets.QLabel("Neuroglancer not running"); self.lbl_link.setWordWrap(True)
         for w in (self.btn_ngl, self.rb_in, self.rb_out, how, self.lbl_link):
@@ -125,6 +126,9 @@ class AnnotateTab(QtWidgets.QWidget):
         self.sp_radius.valueChanged.connect(self._params_changed)
         self.sp_depth.valueChanged.connect(self._params_changed)
         self.table.clicked.connect(self._row_clicked)
+        # click on the cell (or a synapse) in 3D: Neuroglancer jumps there
+        self.viewer.click_keys = {"target", "syn_in", "syn_out", "syn_bad", "soma"}
+        self.viewer.clicked.connect(self._clicked_3d)
 
     # ------------------------------------------------------------------ load the target
     def load_cell(self, _=False, root=None, restore=None):
@@ -159,14 +163,20 @@ class AnnotateTab(QtWidgets.QWidget):
             vv, ff = meshes.simplified(cur, faces)
             progress(0, 0, "sampling the cell surface")
             surf = meshes.sample(cur, 25.0, max_n=1_500_000)     # µm points on the full-resolution mesh
-            return info, vv, ff, surf
+            progress(0, 0, "preparing the outline")
+            tm = meshes.load(cur)
+            slicer = MeshSlicer(np.asarray(tm.vertices) / 1000.0, np.asarray(tm.faces))
+            del tm
+            return info, vv, ff, surf, slicer
 
         self.btn_load.setEnabled(False)
         run_in_thread(self, job, lambda out: self._loaded(out, restore), self._fail, self._progress, self.log)
 
     def _loaded(self, out, restore=None):
         self.btn_load.setEnabled(True)
-        info, vv, ff, surf = out
+        self.prog.setMaximum(1); self.prog.setValue(1); self.prog_lbl.setText("cell loaded")
+        info, vv, ff, surf, self.slicer = out
+        self._outline_at = None
         s = self.ctx.settings
         vox = np.asarray(s.voxel_nm, float)
         soma_um = info["soma_vox"] * vox / 1000 if info["soma_vox"] is not None else None
@@ -248,10 +258,12 @@ class AnnotateTab(QtWidgets.QWidget):
             pos = self._restore.get("position")
             if pos:
                 start = pos
-        self.ngl.setup(img, seg, self.sess.target, start, vox_nm=s.voxel_nm, annotations=anns)
+        self.ngl.setup(img, seg, self.sess.target, start, vox_nm=s.voxel_nm, annotations=anns,
+                       cell_color=STORE.get("target"))
         self.ngl.open_browser()
         self._last_pos = None
         self._last_lines_key = None
+        self._outline_at = None
         self.timer.start()
         self.lbl_link.setText(f"Neuroglancer running: <a href='{self.ngl.url}'>{self.ngl.url}</a> (opened in your browser)")
         self.lbl_link.setOpenExternalLinks(True)
@@ -274,6 +286,8 @@ class AnnotateTab(QtWidgets.QWidget):
                 self._recolor_due = True
                 changed = True
             self.viewer.mark(self.sess.vox_to_um(path[-1]), color="#ffffff", key="__here__")
+        if pos is not None:
+            self._update_outline(pos)
         key = tuple((i, tuple(np.round(a, 1)), tuple(np.round(b, 1))) for i, a, b in lines)
         if key != self._last_lines_key:
             self._last_lines_key = key
@@ -288,6 +302,26 @@ class AnnotateTab(QtWidgets.QWidget):
             self._dirty = True
         if self._dirty and time.time() - self._last_save > 3:
             self._autosave(st)
+
+    def _update_outline(self, pos_vox, force=False):
+        """Redraw the target's outline in Neuroglancer when the section changes or the view moves far."""
+        if getattr(self, "slicer", None) is None or self.ngl is None:
+            return
+        c = self.sess.vox_to_um(pos_vox)
+        z_vox = float(np.floor(float(pos_vox[2]))) + 0.5         # Neuroglancer shows section floor(z); its centre
+        if not force and self._outline_at is not None:
+            z0, xy0 = self._outline_at
+            if z0 == z_vox and np.linalg.norm(c[:2] - xy0) < 8:
+                return
+        z_um = z_vox * self.sess.vox_nm[2] / 1000.0
+        seg = self.slicer.section(z_um, center_xy=c[:2], radius_um=30, max_segments=3000)
+        vox = np.asarray(seg, float) * 1000.0 / self.sess.vox_nm
+        vox[:, :, 2] = z_vox
+        try:
+            self.ngl.set_outline(vox)
+            self._outline_at = (z_vox, c[:2].copy())
+        except Exception as e:
+            self.log(f"outline: {e}")
 
     # ------------------------------------------------------------------ progress
     def _colors(self):
@@ -361,6 +395,15 @@ class AnnotateTab(QtWidgets.QWidget):
         self._syn_ids = list(df["_full"])
         self.model.set(df.drop(columns="_full"))
         self._update_progress()
+
+    def _clicked_3d(self, key, pos):
+        if self.sess is None:
+            return
+        self.viewer.mark(pos, color="#ffffff", key="__pick__")
+        if self.ngl is None:
+            self.log("click the cell after opening Neuroglancer to jump there")
+            return
+        self.ngl.go_to(self.sess.um_to_vox(pos))
 
     def _row_clicked(self, idx):
         if self.sess is None or idx.row() >= len(self._syn_ids):

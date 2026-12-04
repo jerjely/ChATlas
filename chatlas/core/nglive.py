@@ -5,6 +5,7 @@ import webbrowser
 import numpy as np
 
 SYN_LAYER = "synapses"
+OUTLINE_LAYER = "outline"
 
 
 class LiveNeuroglancer:
@@ -43,7 +44,7 @@ class LiveNeuroglancer:
         webbrowser.open(self.url)
 
     def setup(self, img_source, seg_source, target, position_vox, vox_nm=(16, 16, 40), annotations=None,
-              synapse_color="#ffcc00"):
+              synapse_color="#ffcc00", cell_color="#00c864"):
         """EM + the target cell + an empty (or restored) line-annotation layer with the line tool active."""
         ng = self.ng
         dims = ng.CoordinateSpace(names=["x", "y", "z"], units="nm", scales=list(map(float, vox_nm)))
@@ -53,8 +54,16 @@ class LiveNeuroglancer:
                 s.layers["EM"] = ng.ImageLayer(source=img_source)
             if seg_source:
                 s.layers["cells"] = ng.SegmentationLayer(source=seg_source, segments=[int(target)])
-                s.layers["cells"].selected_alpha = 0.25       # outline-like: the EM stays readable
+                s.layers["cells"].selected_alpha = 0.45       # the target clearly tinted, the EM still readable
                 s.layers["cells"].not_selected_alpha = 0.0
+                s.layers["cells"].segment_colors = {int(target): cell_color}
+            # the target's outline in the current section, drawn by ChATlas from its mesh (works without the
+            # segmentation loading in the browser, and is exactly the cell ChATlas tracks)
+            s.layers[OUTLINE_LAYER] = ng.LocalAnnotationLayer(dimensions=dims)
+            s.layers[OUTLINE_LAYER].shader = (
+                f'#uicontrol vec3 color color(default="{cell_color}")\n'
+                "#uicontrol float width slider(min=0.5, max=6, default=2)\n"
+                "void main() { setColor(color); setLineWidth(width); setEndpointMarkerSize(0.0); }")
             s.layers[SYN_LAYER] = ng.LocalAnnotationLayer(dimensions=dims,
                                                           linked_segmentation_layer={"segments": "cells"} if seg_source else None)
             s.layers[SYN_LAYER].annotation_color = synapse_color
@@ -87,6 +96,15 @@ class LiveNeuroglancer:
 
     def state_json(self):
         return self.viewer.state.to_json()
+
+    def set_outline(self, segments_vox):
+        """Replace the outline with line segments (M, 2, 3) in voxel coordinates."""
+        ng = self.ng
+        anns = [ng.LineAnnotation(id=f"o{i}", point_a=list(map(float, a)), point_b=list(map(float, b)))
+                for i, (a, b) in enumerate(np.asarray(segments_vox, float))]
+        with self.viewer.txn() as s:
+            if OUTLINE_LAYER in s.layers:
+                s.layers[OUTLINE_LAYER].annotations = anns
 
     def go_to(self, position_vox):
         with self.viewer.txn() as s:
