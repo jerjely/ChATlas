@@ -158,6 +158,23 @@ def mac(remove=False):
         if other != app and os.path.isdir(other):
             shutil.rmtree(other, ignore_errors=True)
             log(f"removed older launcher {other}")
+    _remove_older_mac_installs()
+
+
+def _remove_older_mac_installs():
+    """Each version installs into its own folder next to the others (constructor's .pkg cannot install into
+    an existing folder); once the new ChATlas.app points here, the older ChATlas folders are removed."""
+    here = os.path.realpath(PREFIX)
+    parent = os.path.dirname(here)
+    for d in sorted(glob.glob(os.path.join(parent, "chatlas-app*"))):
+        d = os.path.realpath(d)
+        name = os.path.basename(d)
+        if d == here or not os.path.isdir(d) or not (name == "chatlas-app" or name.startswith("chatlas-app-")):
+            continue
+        if not os.path.isdir(os.path.join(d, "conda-meta")):     # only remove folders that are ChATlas installs
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+        log(f"removed older installation {d}" + (" (could not remove everything)" if os.path.exists(d) else ""))
 
 
 # ------------------------------------------------------------------ Linux (desktop entry)

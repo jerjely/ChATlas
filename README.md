@@ -44,7 +44,7 @@ Open **Settings**:
 - **Open token page**, log in with the Google account you use in Neuroglancer, copy the token, paste it and click **Save token**. Then **Test connection**.
 - Optional: point **mesh cache** to a folder of meshes you already downloaded, so nothing is downloaded twice. Click **Save settings**.
 
-To update: run the new installer; it installs over the old version (Windows: into `%LOCALAPPDATA%\Programs\ChATlas`, no admin rights needed; the first 1.7 install also removes an old `ChATlas-app` installation from 1.6 and earlier). Your data folder (`~/ChATlas`: settings, mesh cache, outputs) is never touched by installing or uninstalling.
+To update: run the new installer; it installs over the old version (Windows: into `%LOCALAPPDATA%\Programs\ChATlas`, no admin rights needed; the first 1.7 install also removes an old `ChATlas-app` installation from 1.6 and earlier); macOS: from 1.8.5 each version installs into its own folder, `~/Library/chatlas-app-<version>`, and the older folders are removed, so you no longer need to uninstall first). Your data folder (`~/ChATlas`: settings, mesh cache, outputs) is never touched by installing or uninstalling.
 
 ## Synapse partners
 

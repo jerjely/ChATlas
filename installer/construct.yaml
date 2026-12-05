@@ -37,7 +37,9 @@ register_python_default: false
 check_path_spaces: false
 default_prefix: '%USERPROFILE%\ChATlas-app'   # [win]
 default_prefix: ~/chatlas-app                 # [linux]
-pkg_name: chatlas-app                         # [osx]
+# macOS: a .pkg made by constructor refuses to install into a folder that already exists, so each version gets
+# its own folder (~/Library/chatlas-app-<version>); post_install.py then removes the older ones
+pkg_name: chatlas-app-{{ environ.get("CHATLAS_VERSION", "0.0.0") }}   # [osx]
 default_location_pkg: Library                 # [osx]
 extra_files:
   - wheelhouse.zip
