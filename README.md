@@ -77,8 +77,8 @@ Clicking a table row copies the root ID and centres the view on that partner.
 Annotate the synapses of one cell in Neuroglancer while ChATlas tracks your progress on the cell's 3D mesh.
 
 1. **Load cell**: paste the root ID (outdated IDs are updated). An earlier session for the same cell can be continued.
-2. **Open Neuroglancer**: ChATlas starts its own Neuroglancer in your browser with the EM at full resolution, the target cell and an empty `synapses` layer (log in when it asks, as on the CAVE sites). Choose **inputs** or **outputs**; for each synapse, **Ctrl+click** on the partner, then **Ctrl+click** on the target.
-3. As you scroll through the sections, every part of the cell you have looked at (within the radius around the view centre and the sections above and below) turns coloured on the 3D mesh, with the percentage of the cell checked. Synapses appear as dots (inputs red, outputs blue; yellow if neither end touches the target). **Go to the next unchecked part** moves Neuroglancer there; clicking a synapse in the table jumps to it.
+2. **Open Neuroglancer**: ChATlas starts its own Neuroglancer in your browser with the EM at full resolution, the target cell and an empty `synapses` layer (log in when it asks, as on the CAVE sites). For each synapse draw a line from the presynaptic to the postsynaptic side: **Ctrl+click** the presynaptic cell, then **Ctrl+click** the postsynaptic one. A line that starts on another cell and ends on the target is an **input**; one that starts on the target is an **output**. Lines with both or neither end on the target are flagged.
+3. Inputs and outputs have separate progress. Choose what you are **checking for** (inputs, outputs or both); as you scroll through the sections, the parts of the cell you have looked at (within the radius around the view centre and the sections above and below) are marked for that kind, with a percentage bar for each. On the 3D mesh, grey is unchecked, red is checked for inputs, blue for outputs and purple for both. Synapses appear as dots in the same colours (yellow when flagged). **Go to the next unchecked part** moves Neuroglancer there; clicking a synapse in the table jumps to it.
 4. Sessions save automatically (`~/ChATlas/annotation_sessions/`) as Neuroglancer states with each synapse's direction; **Analyse these synapses in Synapse partners** runs the partner analysis on them, with input and output counts per partner.
 
 ## Tables, 3D views and colours
@@ -95,7 +95,7 @@ Every tab has an **Open in Neuroglancer** button. It builds a Neuroglancer state
 
 - Meshes are cached in the mesh cache folder; the first look at a region downloads them, later views are fast.
 - Distances: choose **straight line in 3D** or **along the cell** in the Partners tab. Path distances use the target's L2 chunk graph (chunked-graph adjacency + L2-cache positions; Dijkstra from the origin), falling back to the mesh surface. Annotations on pieces not connected to the origin get no path distance.
-- Partner direction (pre/post) is not encoded in line annotations.
+- In Synapse partners, direction is read from each line's description (written by the Annotate tab); lines drawn elsewhere carry none.
 - Data folder: `~/ChATlas` (Windows: `%USERPROFILE%\ChATlas`) — settings, mesh cache, outputs, `chatlas.log`.
 
 ## Releases (maintainers)
@@ -103,7 +103,7 @@ Every tab has an **Open in Neuroglancer** button. It builds a Neuroglancer state
 Installers are built automatically by GitHub Actions (`.github/workflows/build-installers.yml`) from one conda-forge environment (package list in `installer/construct.yaml`): macOS `.pkg` files with conda **constructor**; the Windows `.exe` with **conda-pack** + **Inno Setup** (`installer/chatlas.iss`), which upgrades in place. The Windows build is test-installed twice (fresh install, then an upgrade over it) before it is published.
 
 1. Set the new version in `chatlas/__init__.py` and `pyproject.toml`.
-2. Commit, then tag and push: `git tag v1.8.2 && git push origin v1.8.2` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
+2. Commit, then tag and push: `git tag v1.8.3 && git push origin v1.8.3` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
 3. About 20–30 minutes later the release appears under **Releases** with the three installers attached.
 
 The workflow can also be started by hand from the **Actions** tab (installers are then kept as workflow artifacts for one day).

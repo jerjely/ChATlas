@@ -17,7 +17,11 @@ def parse_state(text):
     ann_layers = [l for l in state.get("layers", []) if l.get("type") == "annotation"]
     if not ann_layers:
         raise ValueError("No annotation layer in this state.")
-    al = max(ann_layers, key=lambda l: len(l.get("annotations", [])))
+    # ChATlas annotation sessions also hold an 'outline' layer (the target's outline drawn from its mesh): never
+    # analyse that; prefer the 'synapses' layer, otherwise the layer with the most lines
+    named = [l for l in ann_layers if l.get("name") == "synapses"]
+    usable = [l for l in ann_layers if l.get("name") != "outline"] or ann_layers
+    al = named[0] if named else max(usable, key=lambda l: sum(1 for a in l.get("annotations", []) if a.get("type") == "line"))
     src = al.get("source", {})
     dims = (src.get("transform", {}).get("outputDimensions") if isinstance(src, dict) else None) or state["dimensions"]
     res_nm = np.array([dims[a][0] * 1e9 for a in ("x", "y", "z")])

@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from qtpy import QtCore, QtGui, QtWidgets
 
-from ..core.annotate import AnnotationSession, MeshSlicer, default_session_path, load_session_file, lines_from_state
+from ..core.annotate import AnnotationSession, MeshSlicer, _face_frame, default_session_path, load_session_file, lines_from_state
 from ..core.ngl import image_source, segmentation_source
 from .colors import STORE
 from .common import hrow, make_table, run_in_thread
@@ -15,6 +15,8 @@ from .viewer import Viewer3D
 
 UNCHECKED = "#59616e"
 INPUT_COLOR, OUTPUT_COLOR, PROBLEM_COLOR = "#ff3b6b", "#3aa0ff", "#ffcc00"
+# parts checked for both: the average of the two colours (red + blue -> purple)
+BOTH_COLOR = "#" + "".join(f"{(int(INPUT_COLOR[i:i + 2], 16) + int(OUTPUT_COLOR[i:i + 2], 16)) // 2:02x}" for i in (1, 3, 5))
 
 
 def _rgb(hexcol):
@@ -65,23 +67,36 @@ class AnnotateTab(QtWidgets.QWidget):
         v2 = QtWidgets.QVBoxLayout(g2)
         self.btn_ngl = QtWidgets.QPushButton("Open Neuroglancer"); self.btn_ngl.setEnabled(False)
         self.btn_ngl.setToolTip("Starts a Neuroglancer that ChATlas reads live and opens it in your browser")
-        self.rb_in = QtWidgets.QRadioButton("synapses onto the target (inputs)")
-        self.rb_out = QtWidgets.QRadioButton("synapses from the target (outputs)")
-        self.rb_in.setChecked(True)
+        self.cb_mode = QtWidgets.QComboBox()
+        self.cb_mode.addItem("inputs (synapses onto the target)", "inputs")
+        self.cb_mode.addItem("outputs (synapses from the target)", "outputs")
+        self.cb_mode.addItem("both at once", "both")
+        self.cb_mode.setToolTip("Which progress advances while you move through the EM. "
+                                "The direction of each synapse comes from the line itself.")
         how = QtWidgets.QLabel(
-            "Scroll through the sections along the cell. For each synapse: <b>Ctrl+click</b> on the partner, then "
-            "<b>Ctrl+click</b> on the target (a line). New lines get the direction chosen above. "
-            "Everything you have looked at turns coloured on the cell here. "
+            "Scroll through the sections along the cell. For each synapse draw a line from the "
+            "<b>presynaptic</b> side to the <b>postsynaptic</b> side: <b>Ctrl+click</b> the presynaptic cell first, then "
+            "<b>Ctrl+click</b> the postsynaptic one. A line that starts on another cell and ends on the target is an "
+            f"<span style='color:{INPUT_COLOR}'>input</span>; one that starts on the target is an "
+            f"<span style='color:{OUTPUT_COLOR}'>output</span>. "
             "<b>Click the cell in the 3D view</b> to jump there in Neuroglancer.")
         how.setWordWrap(True)
         self.lbl_link = QtWidgets.QLabel("Neuroglancer not running"); self.lbl_link.setWordWrap(True)
-        for w in (self.btn_ngl, self.rb_in, self.rb_out, how, self.lbl_link):
+        for w in (self.btn_ngl, hrow("checking for:", self.cb_mode), how, self.lbl_link):
             v2.addWidget(w)
         L.addWidget(g2)
 
         g3 = QtWidgets.QGroupBox("3 · Progress")
         v3 = QtWidgets.QVBoxLayout(g3)
-        self.bar = QtWidgets.QProgressBar(); self.bar.setRange(0, 1000); self.bar.setFormat("%p% of the cell checked")
+        self.bar_in = QtWidgets.QProgressBar(); self.bar_in.setRange(0, 1000); self.bar_in.setFormat("inputs: %p% checked")
+        self.bar_out = QtWidgets.QProgressBar(); self.bar_out.setRange(0, 1000); self.bar_out.setFormat("outputs: %p% checked")
+        for b, col in ((self.bar_in, INPUT_COLOR), (self.bar_out, OUTPUT_COLOR)):
+            b.setStyleSheet(f"QProgressBar::chunk {{ background-color: {col}; }}")
+        legend = QtWidgets.QLabel(
+            f"<span style='color:{UNCHECKED}'>■</span> not checked &nbsp; "
+            f"<span style='color:{INPUT_COLOR}'>■</span> inputs &nbsp; "
+            f"<span style='color:{OUTPUT_COLOR}'>■</span> outputs &nbsp; "
+            f"<span style='color:{BOTH_COLOR}'>■</span> both")
         self.sp_radius = QtWidgets.QDoubleSpinBox(); self.sp_radius.setRange(0.5, 50); self.sp_radius.setValue(4.0)
         self.sp_radius.setSuffix(" µm"); self.sp_radius.setToolTip("Around the view centre, in the section plane, counts as checked")
         self.sp_depth = QtWidgets.QSpinBox(); self.sp_depth.setRange(0, 25); self.sp_depth.setValue(2)
@@ -89,7 +104,7 @@ class AnnotateTab(QtWidgets.QWidget):
         self.btn_next = QtWidgets.QPushButton("Go to the next unchecked part"); self.btn_next.setEnabled(False)
         self.btn_reset = QtWidgets.QPushButton("Reset progress"); self.btn_reset.setEnabled(False)
         self.lbl_counts = QtWidgets.QLabel("")
-        for w in (self.bar, hrow("checked around the view:", self.sp_radius, self.sp_depth), hrow(self.btn_next, self.btn_reset),
+        for w in (self.bar_in, self.bar_out, legend, hrow("checked around the view:", self.sp_radius, self.sp_depth), hrow(self.btn_next, self.btn_reset),
                   self.lbl_counts):
             v3.addWidget(w)
         L.addWidget(g3)
@@ -121,7 +136,7 @@ class AnnotateTab(QtWidgets.QWidget):
         self.btn_load.clicked.connect(self.load_cell)
         self.btn_resume.clicked.connect(self.resume)
         self.btn_ngl.clicked.connect(self.open_ngl)
-        self.rb_in.toggled.connect(self._mode_changed)
+        self.cb_mode.currentIndexChanged.connect(self._mode_changed)
         self.btn_next.clicked.connect(self.next_unchecked)
         self.btn_reset.clicked.connect(self.reset_progress)
         self.btn_save_as.clicked.connect(self.save_as)
@@ -168,9 +183,11 @@ class AnnotateTab(QtWidgets.QWidget):
             surf = meshes.sample(cur, 25.0, max_n=1_500_000)     # µm points on the full-resolution mesh
             progress(0, 0, "preparing the outline")
             tm = meshes.load(cur)
-            slicer = MeshSlicer(np.asarray(tm.vertices) / 1000.0, np.asarray(tm.faces))
-            del tm
-            return info, vv, ff, surf, slicer
+            fv, fff = np.asarray(tm.vertices) / 1000.0, np.asarray(tm.faces)
+            slicer = MeshSlicer(fv, fff)
+            frame = _face_frame(fv, fff)         # inside/outside test for short lines across the cleft
+            del tm, fv, fff
+            return info, vv, ff, surf, slicer, frame
 
         self.btn_load.setEnabled(False)
         run_in_thread(self, job, lambda out: self._loaded(out, restore), self._fail, self._progress, self.log)
@@ -178,13 +195,16 @@ class AnnotateTab(QtWidgets.QWidget):
     def _loaded(self, out, restore=None):
         self.btn_load.setEnabled(True)
         self.prog.setMaximum(1); self.prog.setValue(1); self.prog_lbl.setText("cell loaded")
-        info, vv, ff, surf, self.slicer = out
+        info, vv, ff, surf, self.slicer = out[:5]
+        frame = out[5] if len(out) > 5 else (None, None)
         self._outline_at = None
         s = self.ctx.settings
         vox = np.asarray(s.voxel_nm, float)
         soma_um = info["soma_vox"] * vox / 1000 if info["soma_vox"] is not None else None
         self.sess = AnnotationSession(info["root_id"], vv, ff, vox_nm=vox, soma_um=soma_um, surface_pts=surf,
+                                      face_centers=frame[0], face_normals=frame[1],
                                       radius_um=self.sp_radius.value(), depth_sections=self.sp_depth.value())
+        self.sess.mode = self.cb_mode.currentData() or "inputs"
         self.info = info
         self.path = default_session_path(info["root_id"])
         self.ed_id.setText(str(info["root_id"]))
@@ -199,7 +219,8 @@ class AnnotateTab(QtWidgets.QWidget):
             if sess:
                 ok = self.sess.apply_session_json(sess)
                 self.sp_radius.setValue(self.sess.radius_um); self.sp_depth.setValue(self.sess.depth_sections)
-                (self.rb_in if self.sess.mode == "inputs" else self.rb_out).setChecked(True)
+                i = self.cb_mode.findData(self.sess.mode)
+                self.cb_mode.blockSignals(True); self.cb_mode.setCurrentIndex(max(i, 0)); self.cb_mode.blockSignals(False)
                 self.log("session restored" + ("" if ok else " (the mesh changed since, so progress starts again)"))
             self._restore = st
             self.sess.classify([(i, a, b) for i, a, b in lines_from_state(st)])
@@ -330,12 +351,16 @@ class AnnotateTab(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------ progress
     def _colors(self):
+        ci, co = self.sess.checked["input"], self.sess.checked["output"]
         rgb = np.tile(_rgb(UNCHECKED), (len(self.sess.verts), 1))
-        rgb[self.sess.checked] = _rgb(STORE.get("target"))
+        rgb[ci & ~co] = _rgb(INPUT_COLOR)
+        rgb[co & ~ci] = _rgb(OUTPUT_COLOR)
+        rgb[ci & co] = _rgb(BOTH_COLOR)
         return rgb
 
     def _update_progress(self):
-        self.bar.setValue(int(round(self.sess.fraction_checked() * 1000)))
+        self.bar_in.setValue(int(round(self.sess.fraction_checked("input") * 1000)))
+        self.bar_out.setValue(int(round(self.sess.fraction_checked("output") * 1000)))
         n_in, n_out, n_bad = self.sess.counts()
         self.lbl_counts.setText(f"{n_in} inputs · {n_out} outputs" + (f" · <span style='color:{PROBLEM_COLOR}'>{n_bad} need a look</span>"
                                                                      if n_bad else ""))
@@ -347,15 +372,16 @@ class AnnotateTab(QtWidgets.QWidget):
 
     def _mode_changed(self):
         if self.sess is not None:
-            self.sess.mode = "inputs" if self.rb_in.isChecked() else "outputs"
-            self.log(f"new synapses are now {'inputs to' if self.sess.mode == 'inputs' else 'outputs from'} the target")
+            self.sess.mode = self.cb_mode.currentData()
+            self.log(f"now checking the cell for {self.sess.mode if self.sess.mode != 'both' else 'inputs and outputs'}")
 
     def next_unchecked(self):
         if self.sess is None:
             return
         p = self.sess.next_unchecked()
         if p is None:
-            QtWidgets.QMessageBox.information(self, "Progress", "The whole cell has been checked.")
+            what = {"inputs": "inputs", "outputs": "outputs", "both": "inputs and outputs"}[self.sess.mode]
+            QtWidgets.QMessageBox.information(self, "Progress", f"The whole cell has been checked for {what}.")
             return
         self.viewer.mark(p, color="#ffcc00", key="__next__")
         if self.ngl is not None:
@@ -364,8 +390,11 @@ class AnnotateTab(QtWidgets.QWidget):
             self.log(f"next unchecked part at {np.round(self.sess.um_to_vox(p)).astype(int).tolist()} (voxels)")
 
     def reset_progress(self):
-        if self.sess is None or QtWidgets.QMessageBox.question(self, "Reset progress",
-                                                                "Mark the whole cell as unchecked again? Synapses are kept.") \
+        if self.sess is None:
+            return
+        what = {"inputs": "inputs", "outputs": "outputs", "both": "both inputs and outputs"}[self.sess.mode]
+        if QtWidgets.QMessageBox.question(self, "Reset progress",
+                                          f"Mark the whole cell as unchecked for {what} again? Synapses are kept.") \
                 != QtWidgets.QMessageBox.Yes:
             return
         self.sess.reset_progress()
@@ -381,22 +410,23 @@ class AnnotateTab(QtWidgets.QWidget):
             v.remove_group(g)
         groups = {"input": ("syn_in", INPUT_COLOR), "output": ("syn_out", OUTPUT_COLOR)}
         for d, (g, col) in groups.items():
-            pts = [x["site_um"] for x in S if x["direction"] == d and x["target_end"] not in ("none",)]
-            labs = [f"{d} {x['id'][:8]} · {x['dist_soma_um']:.0f} µm from soma" for x in S if x["direction"] == d and x["target_end"] != "none"]
+            pts = [x["site_um"] for x in S if x["direction"] == d]
+            labs = [f"{d} {x['id'][:8]} · {x['dist_soma_um']:.0f} µm from soma" for x in S if x["direction"] == d]
             if pts:
                 v.add_points(g, np.array(pts), col, group=g, labels=labs, size=11)
-        bad = [x["site_um"] for x in S if x["target_end"] == "none"]
+        bad = [x for x in S if x["direction"] not in groups]
         if bad:
-            v.add_points("syn_bad", np.array(bad), PROBLEM_COLOR, group="syn_bad",
-                         labels=["neither end touches the target"] * len(bad), size=11)
+            v.add_points("syn_bad", np.array([x["site_um"] for x in bad]), PROBLEM_COLOR, group="syn_bad",
+                         labels=["both ends on the target" if x["target_end"] == "both" else "neither end touches the target"
+                                 for x in bad], size=11)
         v.render()
         rows = [dict(id=x["id"][:12], direction=x["direction"],
-                     on_target={"A": "partner→target", "B": "partner→target", "both": "both ends on target",
-                                "none": "neither end on target"}[x["target_end"]],
+                     line={"A": "target → partner", "B": "partner → target", "both": "both ends on target",
+                           "none": "neither end on target"}[x["target_end"]],
                      dist_soma_um=round(x["dist_soma_um"], 1),
                      x=int(round(x["a_vox"][0])), y=int(round(x["a_vox"][1])), z=int(round(x["a_vox"][2])), _full=x["id"])
                 for x in S]
-        df = pd.DataFrame(rows, columns=["id", "direction", "on_target", "dist_soma_um", "x", "y", "z", "_full"])
+        df = pd.DataFrame(rows, columns=["id", "direction", "line", "dist_soma_um", "x", "y", "z", "_full"])
         self._syn_ids = list(df["_full"])
         self.model.set(df.drop(columns="_full"))
         self._update_progress()
