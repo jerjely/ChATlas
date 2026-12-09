@@ -12,7 +12,8 @@ import sys
 import tempfile
 import zipfile
 
-PIP_PACKAGES = ["caveclient", "cloud-volume", "crackle-codec", "compresso", "fastremap", "fast-simplification", "neuroglancer"]
+PIP_PACKAGES = ["caveclient", "cloud-volume", "crackle-codec", "compresso", "fastremap", "fast-simplification", "neuroglancer",
+                "imagecodecs"]   # imagecodecs: the EM is stored as JPEG XL
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 

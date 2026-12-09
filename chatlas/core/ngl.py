@@ -11,18 +11,55 @@ def _hex(c):
     return c if c.startswith("#") else "#" + c
 
 
+def _sources_file():
+    import os
+    from .config import DATA_DIR
+    return os.path.join(DATA_DIR, "table_cache", "sources.json")
+
+
+def _remember(key, value):
+    import json, os
+    try:
+        p = _sources_file()
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        d = json.load(open(p)) if os.path.exists(p) else {}
+        if d.get(key) != value:
+            d[key] = value
+            json.dump(d, open(p, "w"), indent=1)
+    except Exception:
+        pass
+
+
+def _recall(key):
+    import json, os
+    try:
+        p = _sources_file()
+        return json.load(open(p)).get(key) if os.path.exists(p) else None
+    except Exception:
+        return None
+
+
 def segmentation_source(cave):
-    src = cave.client.info.segmentation_source()
+    try:
+        src = cave.client.info.segmentation_source()
+    except Exception:
+        src = _recall("segmentation")
+        if not src:
+            raise
+        return src
     if src.startswith("graphene://https://"):
         src = src.replace("graphene://https://", "graphene://middleauth+https://")
+    _remember("segmentation", src)
     return src
 
 
 def image_source(cave):
     try:
-        return cave.client.info.image_source()
+        src = cave.client.info.image_source()
+        _remember("image", src)
+        return src
     except Exception:
-        return None
+        return _recall("image")
 
 
 def build_state(seg_source, img_source, segments, voxel_nm=(16, 16, 40), point_layers=None, position=None,

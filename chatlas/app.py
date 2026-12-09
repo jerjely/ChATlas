@@ -4,6 +4,10 @@ import sys
 
 os.environ.setdefault("QT_API", "pyside6")
 
+import socket
+# a download that gets no answer fails after 2 minutes (and is retried) instead of hanging forever
+socket.setdefaulttimeout(120)
+
 from qtpy import QtCore, QtGui, QtWidgets
 
 from . import __app_name__, __version__
@@ -160,6 +164,26 @@ def _install_crash_log():
     return f
 
 
+class WheelGuard(QtCore.QObject):
+    """Scrolling over a number box, drop-down or slider does not change it unless it was clicked first
+    (otherwise scrolling a panel changes values by accident); the scroll goes to the panel instead."""
+    def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.Wheel and isinstance(
+                obj, (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox, QtWidgets.QAbstractSlider)) \
+                and not isinstance(obj, QtWidgets.QScrollBar):      # scroll bars must keep scrolling
+            if not obj.hasFocus():
+                if obj.focusPolicy() == QtCore.Qt.WheelFocus:
+                    obj.setFocusPolicy(QtCore.Qt.StrongFocus)
+                ev.ignore()
+                p = obj.parentWidget()                       # hand the scroll to the panel around it
+                while p is not None and not isinstance(p, QtWidgets.QAbstractScrollArea):
+                    p = p.parentWidget()
+                if p is not None:
+                    QtCore.QCoreApplication.sendEvent(p.verticalScrollBar(), ev)
+                return True
+        return False
+
+
 def main():
     _crash_log = _install_crash_log()
     if sys.platform == "win32":
@@ -169,6 +193,8 @@ def main():
         except Exception:
             pass
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    app._wheel_guard = WheelGuard(app)
+    app.installEventFilter(app._wheel_guard)
     app.setApplicationName(__app_name__)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)

@@ -43,6 +43,7 @@ class AnnotateTab(QtWidgets.QWidget):
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(250)
         self.timer.timeout.connect(self._poll)
+        self.timer.start()          # also without Neuroglancer: lines accepted in the review window arrive this way
 
     # ------------------------------------------------------------------ layout
     def _build(self):
@@ -117,6 +118,9 @@ class AnnotateTab(QtWidgets.QWidget):
         for w in (self.lbl_save, self.btn_save_as, self.btn_partners):
             v4.addWidget(w)
         L.addWidget(g4)
+        from .learn_panel import LearnPanel
+        self.learn = LearnPanel(self)
+        L.addWidget(self.learn)
         L.addStretch(1)
 
         scroll = QtWidgets.QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(left); scroll.setMinimumWidth(430)
@@ -169,7 +173,11 @@ class AnnotateTab(QtWidgets.QWidget):
             if cur != rid:
                 log(f"{rid} is outdated -> current {cur} ({frac:.0%} of the old cell)")
             progress(0, 0, "loading the cell-type tables")
-            labels = cave.labels()
+            try:
+                labels = cave.labels()
+            except Exception as e:                 # server down: carry on without types (mesh and EM are local)
+                log(f"cell-type tables not available ({str(e).splitlines()[0][:90]}); continuing without them")
+                labels = pd.DataFrame(columns=["root_id", "x", "y", "z", "cls", "any_type"])
             row = labels[labels.root_id == cur]
             soma = row[["x", "y", "z"]].iloc[0].to_numpy(float) if len(row) and row[["x", "y", "z"]].iloc[0].notna().all() else None
             info = dict(root_id=cur, requested=rid, cls=row.cls.iloc[0] if len(row) else "not in tables",
@@ -236,6 +244,7 @@ class AnnotateTab(QtWidgets.QWidget):
         self._update_progress()
         for b in (self.btn_ngl, self.btn_next, self.btn_reset, self.btn_save_as, self.btn_partners):
             b.setEnabled(True)
+        self.learn.reset()
         self.log(f"annotation target {info['root_id']} loaded ({len(vv):,} vertices); next: Open Neuroglancer")
 
     def resume(self):
@@ -293,9 +302,12 @@ class AnnotateTab(QtWidgets.QWidget):
         self.timer.start()
         self.lbl_link.setText(f"Neuroglancer running: <a href='{self.ngl.url}'>{self.ngl.url}</a> (opened in your browser)")
         self.lbl_link.setOpenExternalLinks(True)
+        self.learn._refresh()
         self.log(f"Neuroglancer opened at {self.ngl.url}. If the cell does not appear, log in when Neuroglancer asks.")
 
     def _poll(self):
+        if self.sess is not None and self.ngl is None:
+            self.learn.on_poll()                       # reviewing inside ChATlas: accepted lines still arrive
         if self.ngl is None or self.sess is None:
             return
         try:
@@ -308,7 +320,10 @@ class AnnotateTab(QtWidgets.QWidget):
             path.append(pos)
         if path and (self._last_pos is None or np.any(np.abs(path[-1] - self._last_pos) > 1e-3) or len(path) > 1):
             self._last_pos = path[-1]
-            if self.sess.update_path(path):
+            # while reviewing proposed synapses the view jumps from candidate to candidate: looking at one candidate
+            # is not checking the area around it, so those views do not count as checked
+            reviewing = bool(getattr(self.learn, "cands", None))
+            if not reviewing and self.sess.update_path(path):
                 self._recolor_due = True
                 changed = True
             self.viewer.mark(self.sess.vox_to_um(path[-1]), color="#ffffff", key="__here__")
@@ -326,6 +341,7 @@ class AnnotateTab(QtWidgets.QWidget):
             self._update_progress()
         if changed:
             self._dirty = True
+        self.learn.on_poll()
         if self._dirty and time.time() - self._last_save > 3:
             self._autosave(st)
 
@@ -340,7 +356,7 @@ class AnnotateTab(QtWidgets.QWidget):
             if z0 == z_vox and np.linalg.norm(c[:2] - xy0) < 8:
                 return
         z_um = z_vox * self.sess.vox_nm[2] / 1000.0
-        seg = self.slicer.section(z_um, center_xy=c[:2], radius_um=30, max_segments=3000)
+        seg = self.slicer.section(z_um, center_xy=c[:2], radius_um=30, max_segments=1200)
         vox = np.asarray(seg, float) * 1000.0 / self.sess.vox_nm
         vox[:, :, 2] = z_vox
         try:
@@ -452,6 +468,45 @@ class AnnotateTab(QtWidgets.QWidget):
             self.ngl.go_to(self.sess.um_to_vox(x["site_um"]))
 
     # ------------------------------------------------------------------ saving
+    def add_line(self, aid, a_vox, b_vox):
+        """Add a synapse line (presynaptic end first): into Neuroglancer if it is open (read back by the poll),
+        otherwise straight into the session's state, which is saved and given to Neuroglancer when it opens."""
+        if self.ngl is not None:
+            self.ngl.add_line(aid, a_vox, b_vox)
+            return
+        if self._restore is None:
+            self._restore = self._state_for_save()
+        layers = self._restore.setdefault("layers", [])
+        syn = [l for l in layers if l.get("name") == "synapses"]
+        if not syn:
+            layers.append({"type": "annotation", "name": "synapses", "annotations": []})
+            syn = [layers[-1]]
+        syn[0].setdefault("annotations", []).append(
+            {"type": "line", "id": str(aid), "pointA": [float(v) for v in a_vox], "pointB": [float(v) for v in b_vox]})
+        self.sess.classify([(i, a, b) for i, a, b in lines_from_state(self._restore)])
+        self._refresh_synapses()
+        self._dirty = True
+        self._autosave()
+
+    def replace_line(self, aid, a_vox, b_vox):
+        """Move both ends of a line already drawn (in Neuroglancer, or in the saved state when it is closed)."""
+        if self.ngl is not None:
+            if not self.ngl.replace_line(aid, a_vox, b_vox):
+                self.ngl.add_line(aid, a_vox, b_vox)
+            return
+        if self._restore is None:
+            self._restore = self._state_for_save()
+        for l in self._restore.get("layers", []):
+            if l.get("name") == "synapses":
+                for x in l.get("annotations", []):
+                    if str(x.get("id")) == str(aid):
+                        x["pointA"] = [float(v) for v in a_vox]
+                        x["pointB"] = [float(v) for v in b_vox]
+        self.sess.classify([(i, a, b) for i, a, b in lines_from_state(self._restore)])
+        self._refresh_synapses()
+        self._dirty = True
+        self._autosave()
+
     def _state_for_save(self, st=None):
         if self.ngl is not None:
             return (st or self.ngl.viewer.state).to_json()

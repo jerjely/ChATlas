@@ -6,6 +6,12 @@ import numpy as np
 
 SYN_LAYER = "synapses"
 OUTLINE_LAYER = "outline"
+CELL_EM_LAYER = "cell-only EM"
+CAND_LAYER = "candidates"
+# keys while reviewing proposed synapses (Neuroglancer key names)
+# J / K as well: ] and [ need Alt Gr / Option on Hungarian and other keyboards, which Neuroglancer does not see as ] [
+REVIEW_KEYS = {"keyy": "accept", "keyn": "reject", "bracketright": "skip", "bracketleft": "back",
+               "keyj": "skip", "keyk": "back", "keyp": "partner"}
 
 
 class LiveNeuroglancer:
@@ -19,10 +25,27 @@ class LiveNeuroglancer:
         self._lock = threading.Lock()
         self._positions = []
         self.viewer.shared_state.add_changed_callback(self._on_change)
+        self._actions = []
+        self._cell_em = None
+        for key, name in REVIEW_KEYS.items():
+            self.viewer.actions.add(f"chatlas-{name}", lambda s, n=name: self._queue_action(n))
+        with self.viewer.config_state.txn() as c:
+            for key, name in REVIEW_KEYS.items():
+                c.input_event_bindings.viewer[key] = f"chatlas-{name}"
+
+    def _queue_action(self, name):
+        with self._lock:
+            self._actions.append(name)
+
+    def take_actions(self):
+        """Review keys pressed in Neuroglancer since the last call ('accept', 'reject', 'skip', 'back')."""
+        with self._lock:
+            out, self._actions = self._actions, []
+        return out
 
     def _on_change(self):
         try:
-            p = self.viewer.state.position
+            p = self.viewer.shared_state.raw_state.get("position")
             if p is not None and len(p):
                 with self._lock:
                     self._positions.append(np.asarray(p, float))
@@ -105,6 +128,86 @@ class LiveNeuroglancer:
         with self.viewer.txn() as s:
             if OUTLINE_LAYER in s.layers:
                 s.layers[OUTLINE_LAYER].annotations = anns
+
+    def add_line(self, aid, a_vox, b_vox, description=None):
+        """Add a synapse line (presynaptic end first)."""
+        ng = self.ng
+        with self.viewer.txn() as s:
+            s.layers[SYN_LAYER].annotations.append(ng.LineAnnotation(
+                id=str(aid), point_a=list(map(float, a_vox)), point_b=list(map(float, b_vox)), description=description))
+
+    def replace_line(self, aid, a_vox, b_vox):
+        """Move both ends of an existing line (e.g. to another partner cell)."""
+        ng = self.ng
+        with self.viewer.txn() as s:
+            ann = s.layers[SYN_LAYER].annotations
+            for k, x in enumerate(ann):
+                if str(x.id) == str(aid):
+                    ann[k] = ng.LineAnnotation(id=str(aid), point_a=list(map(float, a_vox)),
+                                               point_b=list(map(float, b_vox)), description=x.description)
+                    return True
+        return False
+
+    def set_layer_visible(self, name, visible):
+        with self.viewer.txn() as s:
+            if name in s.layers:
+                s.layers[name].visible = bool(visible)
+
+    def add_cell_em(self, store, dim=None):
+        """Layer with the EM of the target and a band around it; everything else dimmed (or hidden)."""
+        from .emcells import CELL_EM_SHADER, neuroglancer_volume
+        ng = self.ng
+        self._cell_em = neuroglancer_volume(store, ng)
+        with self.viewer.txn() as s:
+            if CELL_EM_LAYER in s.layers:
+                del s.layers[CELL_EM_LAYER]
+            # just above the EM: the segmentation tint and the annotations stay on top
+            names = [l.name for l in s.layers]
+            after = names[names.index("EM") + 1:] if "EM" in names else []
+            moved = [(n, s.layers[n].layer) for n in after]
+            for n in after:
+                del s.layers[n]
+            shader = CELL_EM_SHADER if dim is None else CELL_EM_SHADER.replace("default=0.8", f"default={dim:g}")
+            s.layers[CELL_EM_LAYER] = ng.ImageLayer(source=self._cell_em, shader=shader)
+            for n, layer in moved:
+                s.layers[n] = layer
+            s.selected_layer.layer = SYN_LAYER
+
+    def remove_cell_em(self):
+        with self.viewer.txn() as s:
+            if CELL_EM_LAYER in s.layers:
+                del s.layers[CELL_EM_LAYER]
+        self._cell_em = None
+
+    def set_candidates(self, items, current=None, around=None):
+        """Show proposed synapses as points: items = [(position vox, kind)]; the current one is larger."""
+        ng = self.ng
+        with self.viewer.txn() as s:
+            if CAND_LAYER not in s.layers:
+                s.layers[CAND_LAYER] = ng.LocalAnnotationLayer(dimensions=s.dimensions)
+                s.layers[CAND_LAYER].shader = (
+                    "void main() { setColor(prop_color()); setPointMarkerSize(prop_size()); }")
+                s.layers[CAND_LAYER].annotation_properties = [
+                    ng.AnnotationPropertySpec(id="color", type="rgb", default="#ffcc00"),
+                    ng.AnnotationPropertySpec(id="size", type="float32", default=8)]
+            anns = []
+            centre = current if current is not None else around
+            if centre is not None and len(items) > 60:
+                # only the 60 candidates nearest the current one: every change sends the whole state to the browser
+                centre = int(min(max(centre, 0), len(items) - 1))
+                P = np.array([p for p, _ in items], float)
+                near = np.argsort(((P - P[centre]) ** 2).sum(1))[:60]
+                keep = set(int(i) for i in near) | {centre}
+            else:
+                keep = None
+            for i, (p, kind) in enumerate(items):
+                if keep is not None and i not in keep:
+                    continue
+                col = "#ff3b6b" if kind == "input" else "#3aa0ff"
+                anns.append(ng.PointAnnotation(id=f"c{i}", point=list(map(float, p)),
+                                               props=[col, 22.0 if i == current else 9.0]))
+            s.layers[CAND_LAYER].annotations = anns
+            s.selected_layer.layer = SYN_LAYER
 
     def go_to(self, position_vox):
         with self.viewer.txn() as s:

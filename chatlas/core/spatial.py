@@ -231,28 +231,25 @@ def radial_orientation(contacts, origin_uv, arbor_uv, types, n_perm=999, min_n=3
         R1, a1 = _circ(th, 1)
         R2, a2 = _circ(th, 2)
         row.update(direction_deg=a1, direction_strength=R1, axis_deg=a2, axis_strength=R2)
+        if n >= min_n and len(r_arb):
+            # against the target's own arbor: possible even when this is the only partner type
+            ks = ks_2samp(r, r_arb)
+            ia = [rng.choice(len(th_arb), n, replace=n > len(th_arb)) for _ in range(n_perm)]
+            row.update(p_ks_vs_arbor=float(ks.pvalue), arbor_median_r_um=float(np.median(r_arb)),
+                       p_direction_vs_arbor=(np.sum(np.array([_circ(th_arb[i], 1)[0] for i in ia]) >= R1) + 1) / (n_perm + 1),
+                       p_axis_vs_arbor=(np.sum(np.array([_circ(th_arb[i], 2)[0] for i in ia]) >= R2) + 1) / (n_perm + 1))
         if n >= min_n and len(allr) > n:
+            # against the other partners (random labelling): needs partners of other types
             idx = [rng.choice(len(allr), n, replace=False) for _ in range(n_perm)]
             med0 = np.array([np.median(allr[i]) for i in idx])
             _, p_c, p_p = _mc(np.median(r), med0)
             rest = allr[~m]
             p_mw = float(mannwhitneyu(r, rest).pvalue) if len(rest) >= 3 else np.nan
-            ks = ks_2samp(r, r_arb) if len(r_arb) else None
             R1_0 = np.array([_circ(allth[i], 1)[0] for i in idx])
             R2_0 = np.array([_circ(allth[i], 2)[0] for i in idx])
-            p_dir = (np.sum(R1_0 >= R1) + 1) / (n_perm + 1)
-            p_axis = (np.sum(R2_0 >= R2) + 1) / (n_perm + 1)
-            if len(th_arb):
-                ia = [rng.choice(len(th_arb), n, replace=False) for _ in range(n_perm)]
-                p_dir_arb = (np.sum(np.array([_circ(th_arb[i], 1)[0] for i in ia]) >= R1) + 1) / (n_perm + 1)
-                p_axis_arb = (np.sum(np.array([_circ(th_arb[i], 2)[0] for i in ia]) >= R2) + 1) / (n_perm + 1)
-            else:
-                p_dir_arb = p_axis_arb = np.nan
             row.update(p_centre_vs_partners=p_c, p_periphery_vs_partners=p_p, p_mannwhitney_vs_partners=p_mw,
-                       p_ks_vs_arbor=float(ks.pvalue) if ks else np.nan,
-                       arbor_median_r_um=float(np.median(r_arb)) if len(r_arb) else np.nan,
-                       p_direction_vs_partners=p_dir, p_direction_vs_arbor=p_dir_arb,
-                       p_axis_vs_partners=p_axis, p_axis_vs_arbor=p_axis_arb)
+                       p_direction_vs_partners=(np.sum(R1_0 >= R1) + 1) / (n_perm + 1),
+                       p_axis_vs_partners=(np.sum(R2_0 >= R2) + 1) / (n_perm + 1))
         rows.append(row)
     # all partners together, against the arbor only (does the cell get its input in one place?)
     if len(allr) >= min_n and len(r_arb):
@@ -265,40 +262,47 @@ def radial_orientation(contacts, origin_uv, arbor_uv, types, n_perm=999, min_n=3
                         "p_direction_vs_arbor": (np.sum(np.array([_circ(th_arb[i], 1)[0] for i in ia]) >= R1) + 1) / (n_perm + 1),
                         "p_axis_vs_arbor": (np.sum(np.array([_circ(th_arb[i], 2)[0] for i in ia]) >= R2) + 1) / (n_perm + 1)})
     S = pd.DataFrame(rows)
-    if len(S) and "p_centre_vs_partners" in S:
-        k = int((S.type != "all partners").sum()) or 1
-        pcols = [c for c in S if c.startswith("p_")]
-        for c in pcols:
-            S[c + "_bonf"] = (S[c] * k).clip(upper=1)
+    pcols = [c for c in S if c.startswith("p_")]
+    k = int((S.type != "all partners").sum()) if len(S) else 1
+    for c in pcols:
+        S[c + "_bonf"] = (S[c] * max(k, 1)).clip(upper=1)
+    g = lambda r, c: r.get(c, np.nan) if c in r else np.nan
 
-        def rad(r):
-            if r.type == "all partners":
-                if r.p_ks_vs_arbor >= 0.05:
-                    return "follows the arbor"
-                return "more central than the arbor" if r.median_r_um < r.arbor_median_r_um else "more peripheral than the arbor"
-            if np.isnan(r.get("p_centre_vs_partners", np.nan)):
-                return "too few cells"
+    def rad(r):
+        if r.type != "all partners" and not np.isnan(g(r, "p_centre_vs_partners_bonf")):
             if r.p_centre_vs_partners_bonf < 0.05:
                 return "more central than other partners"
             if r.p_periphery_vs_partners_bonf < 0.05:
                 return "more peripheral than other partners"
             return "no difference"
+        p = g(r, "p_ks_vs_arbor") if r.type == "all partners" else g(r, "p_ks_vs_arbor_bonf")
+        if np.isnan(p):
+            return "too few cells"
+        if p >= 0.05:
+            return "follows the arbor"
+        return ("more central" if r.median_r_um < r.arbor_median_r_um else "more peripheral") + " than the arbor"
 
-        def ori(r):
-            if r.type == "all partners":
-                out = [f"direction {r.direction_deg:.0f}°"] if r.p_direction_vs_arbor < 0.05 else []
-                out += [f"axis {r.axis_deg:.0f}°/{(r.axis_deg + 180) % 360:.0f}°"] if r.p_axis_vs_arbor < 0.05 else []
-                return ", ".join(out) or "follows the arbor"
-            if np.isnan(r.get("p_direction_vs_partners", np.nan)):
-                return "too few cells"
-            out = []
-            if r.p_direction_vs_partners_bonf < 0.05 and r.p_direction_vs_arbor_bonf < 0.05:
-                out.append(f"direction {r.direction_deg:.0f}°")
-            if r.p_axis_vs_partners_bonf < 0.05 and r.p_axis_vs_arbor_bonf < 0.05:
-                out.append(f"axis {r.axis_deg:.0f}°/{(r.axis_deg + 180) % 360:.0f}°")
-            return ", ".join(out) or "no preference"
+    def ori(r):
+        sfx = "" if r.type == "all partners" else "_bonf"
+        pda, paa = g(r, "p_direction_vs_arbor" + sfx), g(r, "p_axis_vs_arbor" + sfx)
+        if np.isnan(pda):
+            return "too few cells"
+        pdp, pap = g(r, "p_direction_vs_partners_bonf"), g(r, "p_axis_vs_partners_bonf")
+        both = r.type != "all partners" and not np.isnan(pdp)
+        out = []
+        if pda < 0.05 and (not both or pdp < 0.05):
+            out.append(f"direction {r.direction_deg:.0f}°")
+        if paa < 0.05 and (not both or pap < 0.05):
+            out.append(f"axis {r.axis_deg:.0f}°/{(r.axis_deg + 180) % 360:.0f}°")
+        if not out:
+            return "no preference" if both else "follows the arbor"
+        return ", ".join(out) + ("" if both or r.type == "all partners" else " (vs arbor)")
+
+    if len(S):
         S["centre_periphery"] = S.apply(rad, axis=1)
         S["orientation"] = S.apply(ori, axis=1)
+    else:
+        S["centre_periphery"] = []; S["orientation"] = []
     # pairwise differences in distance from the soma (Mann–Whitney, Bonferroni over pairs)
     tt = [t for t in types if (C.best_type == t).sum() >= min_n and t not in ("unknown", "no partner")]
     pw = pd.DataFrame(np.nan, index=tt, columns=tt)

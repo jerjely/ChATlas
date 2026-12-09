@@ -1,0 +1,820 @@
+"""Annotate tab, extra panels: the cell-only EM view and the synapse learner (train, propose, review)."""
+import json
+import os
+import re
+import subprocess
+import sys
+
+import numpy as np
+from qtpy import QtCore, QtWidgets
+
+from ..core.annotate import AnnotationSession, MeshSlicer, _face_frame, load_session_file
+from ..core.config import DATA_DIR
+from ..core.ngl import image_source
+from .common import hrow, run_in_thread
+
+MODEL_DIR = os.path.join(DATA_DIR, "synapse_models")
+INPUT_COLOR, OUTPUT_COLOR, CAND_COLOR = "#ff3b6b", "#3aa0ff", "#ffcc00"
+
+
+def _ensure_imagecodecs(log, progress):
+    """The dataset's EM is stored as JPEG XL, which CloudVolume decodes with imagecodecs: install it if missing."""
+    try:
+        import imagecodecs  # noqa: F401
+        return
+    except Exception:
+        pass
+    progress(0, 0, "installing imagecodecs (needed to read the EM)")
+    log("installing imagecodecs (the EM is stored as JPEG XL)")
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                        "--no-warn-script-location", "imagecodecs"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("could not install imagecodecs (needed to read the EM):\n" + (r.stderr or r.stdout)[-2000:]
+                           + "\n\nIn Terminal: \"" + sys.executable + "\" -m pip install imagecodecs")
+    import importlib
+    importlib.invalidate_caches()
+
+
+def _order_along(cands, sess):
+    """Visit order for reviewing: start at the candidate nearest the soma (or the first), then always go to the
+    nearest one not yet visited, so consecutive candidates are close and Neuroglancer can reuse its EM."""
+    if len(cands) < 3:
+        return cands
+    P = np.array([c["pos_um"] for c in cands], float)
+    start = int(np.argmin(np.linalg.norm(P - sess.soma_um, axis=1))) if sess.soma_um is not None else 0
+    left = np.ones(len(P), bool)
+    order, cur = [], start
+    for _ in range(len(P)):
+        order.append(cur)
+        left[cur] = False
+        if not left.any():
+            break
+        idx = np.flatnonzero(left)
+        cur = int(idx[np.argmin(((P[idx] - P[cur]) ** 2).sum(1))])
+    return [cands[i] for i in order]
+
+
+def state_lines(st):
+    """Lines of the annotation layer to learn from: 'synapses' if present, otherwise the layer with most lines
+    (never ChATlas's 'outline')."""
+    layers = [l for l in st.get("layers", []) if l.get("type") == "annotation" and l.get("name") != "outline"]
+    named = [l for l in layers if l.get("name") == "synapses"]
+    if not layers:
+        return [], None
+    lay = named[0] if named else max(layers, key=lambda l: len(l.get("annotations", [])))
+    return [(a.get("id"), a["pointA"], a["pointB"]) for a in lay.get("annotations", []) if a.get("type") == "line"], lay.get("name")
+
+
+def visible_segments(st):
+    return [str(x) for l in st.get("layers", []) if l.get("type") == "segmentation"
+            for x in l.get("segments", []) if not str(x).startswith("!")]
+
+
+class ReferenceDialog(QtWidgets.QDialog):
+    def __init__(self, segs, n_lines, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Add a reference cell")
+        f = QtWidgets.QFormLayout(self)
+        self.cb_cell = QtWidgets.QComboBox(); self.cb_cell.setEditable(True); self.cb_cell.addItems(segs)
+        self.cb_dir = QtWidgets.QComboBox()
+        self.cb_dir.addItem("all are outputs of this cell (whichever way drawn)", "output")
+        self.cb_dir.addItem("all are inputs of this cell (whichever way drawn)", "input")
+        self.cb_dir.addItem("lines go presynaptic → postsynaptic", "lines")
+        self.cb_dir.addItem("unknown (learn only 'synapse here')", "unknown")
+        self.cb_dir.setCurrentIndex(3)
+        self.ck_all = QtWidgets.QCheckBox("(nearly) all synapses of this kind on this cell are annotated")
+        self.ck_all.setChecked(True)
+        self.ck_all.setToolTip("Then membrane far from every line is used as 'no synapse'. "
+                               "Without it, only the lines are used (no 'no synapse' examples from this cell).")
+        f.addRow(QtWidgets.QLabel(f"{n_lines} line annotations in the file."))
+        f.addRow("cell:", self.cb_cell)
+        f.addRow("direction of the lines:", self.cb_dir)
+        f.addRow(self.ck_all)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
+        f.addRow(bb)
+
+
+class LearnPanel(QtWidgets.QWidget):
+    """Lives in the Annotate tab's left column; `tab` is the AnnotateTab (session, Neuroglancer, 3D viewer)."""
+
+    def __init__(self, tab):
+        super().__init__(tab)
+        self.tab = tab
+        self.store = None
+        self.learner = None
+        self.cands = []
+        self.idx = 0
+        self._n_accepted = 0
+        import queue
+        self._refined = queue.Queue()          # (id, a, b, partner) from the background line placement
+        self._build()
+        self.reset()
+
+    # ------------------------------------------------------------------ layout
+    def _build(self):
+        L = QtWidgets.QVBoxLayout(self); L.setContentsMargins(0, 0, 0, 0)
+        g5 = QtWidgets.QGroupBox("5 · Cell-only EM")
+        v5 = QtWidgets.QVBoxLayout(g5)
+        info = QtWidgets.QLabel("Shows only the target and a band around its membrane; the rest of the EM is dimmed. "
+                                "The EM is downloaded in blocks as you go and kept on disk.")
+        info.setWordWrap(True)
+        self.sp_band = QtWidgets.QDoubleSpinBox(); self.sp_band.setRange(0.1, 3.0); self.sp_band.setSingleStep(0.1)
+        self.sp_band.setValue(0.5); self.sp_band.setSuffix(" µm")
+        self.sp_band.setToolTip("How much EM to keep around the target's membrane (the partner's vesicles / ribbon "
+                                "are within ~0.3 µm of the cleft)")
+        self.ck_meshmask = QtWidgets.QCheckBox("outline from the cell's mesh (faster, no segmentation download)")
+        self.ck_meshmask.setChecked(QtCore.QSettings("ChATlas", "ChATlas").value("learn/meshmask", "true") == "true")
+        self.ck_meshmask.setToolTip("New EM blocks need only the EM itself; the cell's outline is cut from its mesh. "
+                                    "Untick to take the outline from the segmentation (exact, but needs the dataset "
+                                    "server for every block).")
+        self.ck_meshmask.toggled.connect(self._meshmask_toggled)
+        self.btn_em = QtWidgets.QPushButton("Show cell-only EM in Neuroglancer")
+        self.btn_em.setToolTip("In Neuroglancer the layer 'cell-only EM' has sliders: 'dim' (how dark the rest gets) "
+                               "and 'only_cell' (hide the rest completely)")
+        self.btn_dl = QtWidgets.QPushButton("Download the EM around the whole cell")
+        self.btn_dl.setToolTip("Optional: everything at once (the learner also downloads what it needs by itself)")
+        self.lbl_em = QtWidgets.QLabel(""); self.lbl_em.setWordWrap(True)
+        for w in (info, hrow("band around the membrane:", self.sp_band), self.ck_meshmask, self.btn_em, self.btn_dl, self.lbl_em):
+            v5.addWidget(w)
+        L.addWidget(g5)
+
+        g6 = QtWidgets.QGroupBox("6 · Learn synapses")
+        v6 = QtWidgets.QVBoxLayout(g6)
+        self.lbl_torch = QtWidgets.QLabel(""); self.lbl_torch.setWordWrap(True)
+        self.btn_torch = QtWidgets.QPushButton("Install PyTorch (about 200–300 MB, needs internet)")
+        how = QtWidgets.QLabel(
+            "Learns from your lines (synapses) and from the parts you checked without finding one (no synapse), "
+            "then proposes synapses in the parts not checked yet. Review them in Neuroglancer: "
+            "<b>Y</b> accept (becomes a line), <b>N</b> reject (teaches 'no synapse'), <b>J</b> (or ]) next, <b>K</b> (or [) back, "
+            "<b>P</b> moves the last accepted line to the next likely partner cell. Train again after a round of reviews: it gets better each time.")
+        how.setWordWrap(True)
+        self.btn_ref = QtWidgets.QPushButton("Add a reference cell…")
+        self.btn_ref.setToolTip("Another cell with many synapses annotated (a Neuroglancer state or ChATlas session)")
+        self.lbl_refs = QtWidgets.QLabel("no reference cells"); self.lbl_refs.setWordWrap(True)
+        self.sp_epochs = QtWidgets.QSpinBox(); self.sp_epochs.setRange(4, 200); self.sp_epochs.setValue(40)
+        self.sp_epochs.setSuffix(" epochs")
+        self.btn_train = QtWidgets.QPushButton("Train"); self.btn_train.setObjectName("primary")
+        self.btn_cancel = QtWidgets.QPushButton("Cancel"); self.btn_cancel.setEnabled(False)
+        self.ck_gpu = QtWidgets.QCheckBox("use the GPU (Apple silicon / NVIDIA)")
+        self.ck_gpu.setChecked(QtCore.QSettings("ChATlas", "ChATlas").value("learn/gpu", "true") == "true")
+        self.ck_gpu.setToolTip("Much faster. Untick if training fails or the model does not learn: the CPU always works.")
+        self.ck_gpu.toggled.connect(lambda on: QtCore.QSettings("ChATlas", "ChATlas").setValue("learn/gpu", "true" if on else "false"))
+        self.btn_load_model = QtWidgets.QPushButton("Load a model…")
+        self.btn_load_model.setToolTip("Use a model trained on another cell (e.g. one of the same type)")
+        self.prog = QtWidgets.QProgressBar(); self.prog_lbl = QtWidgets.QLabel("")
+        self.lbl_model = QtWidgets.QLabel("no model yet"); self.lbl_model.setWordWrap(True)
+        self.cb_where = QtWidgets.QComboBox()
+        self.cb_where.addItem("in the parts not checked yet", "unchecked")
+        self.cb_where.addItem("on the whole cell", "all")
+        self.sp_thr = QtWidgets.QDoubleSpinBox(); self.sp_thr.setRange(0.05, 0.99); self.sp_thr.setSingleStep(0.05)
+        self.sp_thr.setValue(0.5); self.sp_thr.setPrefix("certainty ≥ ")
+        self.sp_thr.setToolTip("Set after training: the certainty at which the model found 90 % of the synapses it "
+                               "had not seen. Lower finds more (and more false ones).")
+        self.cb_order = QtWidgets.QComboBox()
+        self.cb_order.addItem("review in order along the cell (faster)", "path")
+        self.cb_order.addItem("review the most certain first", "certainty")
+        self.cb_order.setToolTip("Along the cell: each candidate is next to the previous one, so Neuroglancer reuses the "
+                                 "EM it just loaded instead of jumping across the cell")
+        self.ck_local = QtWidgets.QCheckBox("review with the EM saved on this computer (faster)")
+        self.ck_local.setToolTip("Shows the downloaded EM (the cell and the band around it) and switches off the EM "
+                                 "streamed from the internet. Outside the band the image is black.")
+        self.ck_local.toggled.connect(self._local_em_toggled)
+        self.btn_find = QtWidgets.QPushButton("Find synapses")
+        self.lbl_cand = QtWidgets.QLabel(""); self.lbl_cand.setWordWrap(True)
+        self.ck_stay = QtWidgets.QCheckBox("after Y, stay to check the line (J goes on)")
+        self.ck_stay.setChecked(QtCore.QSettings("ChATlas", "ChATlas").value("learn/stay", "true") == "true")
+        self.ck_stay.setToolTip("Shows the new line and names the partner cell before moving to the next candidate")
+        self.ck_stay.toggled.connect(lambda on: QtCore.QSettings("ChATlas", "ChATlas").setValue("learn/stay", "true" if on else "false"))
+        self.btn_here = QtWidgets.QPushButton("Review here, without Neuroglancer (faster)")
+        self.btn_here.setToolTip("Shows each candidate's EM with the target's outline and the proposed line in ChATlas; "
+                                 "Y accept, N reject, J next, K back, ↑/↓ sections")
+        self.btn_here.clicked.connect(self.review_here)
+        self.btn_back = QtWidgets.QPushButton("◀ K")
+        self.btn_acc = QtWidgets.QPushButton("Accept (Y)")
+        self.btn_rej = QtWidgets.QPushButton("Reject (N)")
+        self.btn_skip = QtWidgets.QPushButton("J ▶")
+        self.btn_partner = QtWidgets.QPushButton("Other partner (P)")
+        self.btn_partner.setToolTip("Moves the partner end of the last accepted line to the next cell touching the target "
+                                    "at that site (up to 3 are offered)")
+        self.btn_check_partners = QtWidgets.QPushButton("Check the partner ends on lines already drawn")
+        self.btn_check_partners.setToolTip("Tests how often the automatic partner end lands in the right cell, on 40 lines "
+                                           "of each reference cell and of this cell (needs the segmentation server)")
+        for w in (self.lbl_torch, self.btn_torch, how, hrow(self.btn_ref), self.lbl_refs,
+                  hrow(self.sp_epochs, self.btn_train, self.btn_cancel), self.ck_gpu, hrow(self.btn_load_model), self.prog, self.prog_lbl,
+                  self.lbl_model, hrow(self.cb_where, self.sp_thr), self.cb_order, self.ck_local, self.btn_find, self.lbl_cand,
+                  self.btn_here, hrow(self.btn_back, self.btn_acc, self.btn_rej, self.btn_skip), self.btn_partner, self.ck_stay,
+                  self.btn_check_partners):
+            v6.addWidget(w)
+        L.addWidget(g6)
+
+        self.btn_em.clicked.connect(self.show_cell_em)
+        self.btn_dl.clicked.connect(self.download_all)
+        self.btn_torch.clicked.connect(self.install_torch)
+        self.btn_ref.clicked.connect(self.add_reference)
+        self.btn_train.clicked.connect(self.train)
+        self.btn_cancel.clicked.connect(self.cancel)
+        self.btn_load_model.clicked.connect(self.load_model)
+        self.btn_find.clicked.connect(self.find)
+        self.btn_acc.clicked.connect(lambda: self.review("accept"))
+        self.btn_rej.clicked.connect(lambda: self.review("reject"))
+        self.btn_skip.clicked.connect(lambda: self.review("skip"))
+        self.btn_back.clicked.connect(lambda: self.review("back"))
+        self.btn_partner.clicked.connect(lambda: self.review("partner", from_dialog=True))
+        self.btn_check_partners.clicked.connect(self.check_partners)
+        self.sp_band.valueChanged.connect(self._band_changed)
+
+    # ------------------------------------------------------------------ state
+    def reset(self):
+        """A new target cell was loaded."""
+        self.store, self.learner, self.cands, self.idx = None, None, [], 0
+        self._hold = False
+        self._job = getattr(self, "_job", None)
+        self.lbl_refs.setText("no reference cells")
+        self.lbl_model.setText("no model yet")
+        self.lbl_em.setText("")
+        self._show_cands()
+        self._refresh()
+        if getattr(self.tab, "sess", None) is not None and os.path.exists(self._model_path()):
+            self.lbl_model.setText("a model from an earlier session is saved for this cell: it is loaded when needed")
+
+    def _refresh(self):
+        from ..core.synlearn import torch_available
+        has = getattr(self.tab, "sess", None) is not None
+        tav = torch_available()
+        self.lbl_torch.setVisible(not tav)
+        self.btn_torch.setVisible(not tav)
+        if not tav:
+            self.lbl_torch.setText("The synapse learner needs PyTorch, which is not installed yet.")
+        busy = self._job is not None
+        for b in (self.btn_em, self.btn_dl):
+            b.setEnabled(has and not busy)
+        for b in (self.btn_ref, self.btn_train, self.btn_load_model):
+            b.setEnabled(has and tav and not busy)
+        self.btn_find.setEnabled(has and tav and not busy and (self.learner is not None and self.learner.net is not None
+                                                                or os.path.exists(self._model_path())))
+        self.btn_cancel.setEnabled(busy)
+        self.btn_partner.setEnabled(len((getattr(self, "_last_line", None) or {}).get("options") or []) > 1)
+        self.btn_check_partners.setEnabled(has and not busy and self.learner is not None)
+        self.btn_here.setEnabled(bool(self.cands) and self.store is not None)
+        rev = bool(self.cands) and self.tab.ngl is not None
+        for b in (self.btn_acc, self.btn_rej, self.btn_skip, self.btn_back):
+            b.setEnabled(rev)
+
+    def _model_path(self):
+        return os.path.join(MODEL_DIR, f"target_{self.tab.sess.target}.pt") if self.tab.sess is not None else ""
+
+    def _meshmask_toggled(self, on):
+        QtCore.QSettings("ChATlas", "ChATlas").setValue("learn/meshmask", "true" if on else "false")
+        self.store = None                           # made again with the chosen outline source when next needed
+        if self.learner is not None:
+            self.learner.target.store = None
+
+    def _band_changed(self):
+        if self.store is not None and abs(self.store.band_um - self.sp_band.value()) > 1e-6:
+            self.store = None                       # rebuilt with the new band when next needed
+            if self.learner is not None:
+                self.learner.target.store = None
+            if self.tab.ngl is not None:
+                self.tab.ngl.remove_cell_em()
+            self.lbl_em.setText("band changed: click 'Show cell-only EM' again")
+
+    # ------------------------------------------------------------------ store
+    def _make_store(self, root, sess, log, slicer=None):
+        from ..core.emcells import CellEMStore, CloudCellSource, MeshCellSource
+        s = self.tab.ctx.settings
+        if slicer is None and int(root) == int(getattr(self.tab.sess, "target", -1)):
+            slicer = getattr(self.tab, "slicer", None)
+        try:
+            if self.ck_meshmask.isChecked() and slicer is not None:
+                src = MeshCellSource(image_source(self.tab.ctx.cave), s.voxel_nm, slicer, cave=self.tab.ctx.cave,
+                                     root=root, log=log)
+            else:
+                src = CloudCellSource(self.tab.ctx.cave, root, image_source(self.tab.ctx.cave), s.voxel_nm, log=log)
+        except Exception as e:
+            src = None
+            log(f"dataset server not reachable ({str(e).splitlines()[0][:90]}): using only the EM already saved "
+                f"for this cell; new lines get the simple placement until the server is back")
+        store = CellEMStore(root, src, sess.touch_tree.data, s.voxel_nm, band_um=self.sp_band.value())
+        if src is None:
+            n = store.n_cached()
+            if n == 0:
+                raise RuntimeError("The dataset server is not reachable and no EM is saved for this cell yet.")
+            log(f"offline: {n} of {len(store.blocks)} EM blocks of this cell are on disk")
+        return store
+
+    def _with_store(self, then):
+        """Run then() once the target's store exists (made in the background the first time)."""
+        if self.store is not None:
+            then()
+            return
+        sess = self.tab.sess
+
+        def job(log, progress, cancelled):
+            _ensure_imagecodecs(log, progress)
+            progress(0, 0, "connecting to the EM")
+            return self._make_store(sess.target, sess, log)
+
+        def done(store):
+            self._job = None
+            self.store = store
+            if self.learner is not None:
+                self.learner.target.store = store
+            self._em_status()
+            self._refresh()
+            then()
+        self._start(job, done)
+
+    def _em_status(self):
+        if self.store is not None:
+            n, c = len(self.store.blocks), self.store.n_cached()
+            self.lbl_em.setText(f"{c} of {n} blocks around the cell downloaded "
+                                f"({self.store.B.tolist()} voxels each)<br><small>{self.store.cache_dir}</small>")
+
+    def show_cell_em(self):
+        if self.tab.ngl is None:
+            QtWidgets.QMessageBox.information(self, "Cell-only EM", "Open Neuroglancer first (step 2).")
+            return
+
+        def go():
+            self.tab.ngl.add_cell_em(self.store)
+            self.tab.log("cell-only EM added to Neuroglancer (layer 'cell-only EM': sliders 'dim' and 'only_cell')")
+        self._with_store(go)
+
+    def _local_em_toggled(self, on):
+        if self.tab.ngl is None:
+            return
+        if on:
+            def go():
+                self.tab.ngl.add_cell_em(self.store, dim=1.0)    # outside the band: black (nothing to load there)
+                self.tab.ngl.set_layer_visible("EM", False)
+                self.tab.log("reviewing with the saved EM (the internet EM layer is switched off)")
+            self._with_store(go)
+        else:
+            self.tab.ngl.set_layer_visible("EM", True)
+            self.tab.ngl.remove_cell_em()
+            self.tab.log("reviewing with the EM from the internet again")
+
+    def download_all(self):
+        def go():
+            store = self.store
+
+            def job(log, progress, cancelled):
+                failed = store.prefetch(sorted(store.blocks), progress=progress, cancelled=cancelled)
+                return failed
+
+            def done(failed):
+                self._job = None
+                self._em_status()
+                self._refresh()
+                self.tab.log(f"EM around the cell downloaded" + (f" ({failed} blocks failed)" if failed else ""))
+            self._start(job, done)
+        self._with_store(go)
+
+    # ------------------------------------------------------------------ PyTorch
+    def install_torch(self):
+        if QtWidgets.QMessageBox.question(
+                self, "Install PyTorch", "Download and install PyTorch into ChATlas's Python (about 200–300 MB)?") \
+                != QtWidgets.QMessageBox.Yes:
+            return
+
+        def job(log, progress, cancelled):
+            progress(0, 0, "installing PyTorch (this takes a few minutes)")
+            r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                                "--no-warn-script-location", "torch", "imagecodecs"], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError("pip could not install PyTorch:\n" + (r.stderr or r.stdout)[-2500:])
+            return True
+
+        def done(_):
+            self._job = None
+            import importlib
+            importlib.invalidate_caches()
+            self.tab.log("PyTorch installed")
+            self._refresh()
+        self._start(job, done)
+
+    # ------------------------------------------------------------------ learner
+    def _ensure_learner(self):
+        from ..core.synlearn import SynapseLearner
+        if self.learner is None:
+            self.learner = SynapseLearner(self.tab.sess, self.store)
+        self.learner.target.store = self.store
+        self.learner.device = None if self.ck_gpu.isChecked() else "cpu"
+        return self.learner
+
+    def add_reference(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Reference cell: Neuroglancer state or ChATlas session",
+                                                        "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            st, sjs = load_session_file(path)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, "Reference cell", f"Could not read the file:\n{e}")
+            return
+        lines, layer = state_lines(st)
+        if not lines:
+            QtWidgets.QMessageBox.information(self, "Reference cell", "No line annotations in this file.")
+            return
+        segs = visible_segments(st)
+        if sjs and sjs.get("target"):
+            segs = [str(sjs["target"])] + [x for x in segs if x != str(sjs["target"])]
+        dlg = ReferenceDialog(segs, len(lines), self)
+        if sjs:                                     # a ChATlas session: directions are drawn pre -> post
+            dlg.cb_dir.setCurrentIndex(2 if int(sjs.get("version", 1)) >= 2 else 3)
+            dlg.ck_all.setChecked(False)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        m = re.search(r"\d{6,}", dlg.cb_cell.currentText())
+        if not m:
+            return
+        policy, all_checked = dlg.cb_dir.currentData(), dlg.ck_all.isChecked()
+        rid = int(m.group(0))
+        dir_known = policy == "lines"
+        fixed = policy if policy in ("input", "output") else None
+        cave, meshes, s = self.tab.ctx.cave, self.tab.ctx.meshes, self.tab.ctx.settings
+        vox = np.asarray(s.voxel_nm, float)
+        name = os.path.basename(path)
+
+        def job(log, progress, cancelled):
+            progress(0, 0, "reference cell: checking the ID")
+            try:
+                cur, _ = cave.current_root(rid)
+            except Exception:
+                cur = rid
+            progress(0, 0, "reference cell: mesh")
+            if cur not in meshes.ensure([cur], log=log, progress=progress, cancelled=cancelled):
+                raise RuntimeError(f"no mesh for {cur}")
+            vv, ff = meshes.simplified(cur, 80000)
+            surf = meshes.sample(cur, 25.0, max_n=1_500_000)
+            tm = meshes.load(cur)
+            fv, fff = np.asarray(tm.vertices) / 1000.0, np.asarray(tm.faces)
+            frame = _face_frame(fv, fff)
+            ref_slicer = MeshSlicer(fv, fff)
+            del tm
+            rs = AnnotationSession(cur, vv, ff, vox_nm=vox, surface_pts=surf, face_centers=frame[0], face_normals=frame[1])
+            if sjs and not all_checked:
+                rs.apply_session_json(sjs)
+                # the checked areas of older sessions were also marked while jumping between proposed synapses,
+                # so they are not reliable "no synapse" ground: use only the lines and the rejections
+                for k in rs.checked:
+                    rs.checked[k][:] = False
+            rs.classify([(i, np.asarray(a, float), np.asarray(b, float)) for i, a, b in lines])
+            _ensure_imagecodecs(log, progress)
+            progress(0, 0, "reference cell: connecting to the EM")
+            store = self._make_store(cur, rs, log, slicer=ref_slicer)
+            return cur, rs, store
+
+        def done(out):
+            self._job = None
+            cur, rs, store = out
+            if int(cur) == int(self.tab.sess.target):
+                QtWidgets.QMessageBox.warning(
+                    self, "Reference cell",
+                    "The reference is the same cell as the target. Training works, but the test on held-out synapses "
+                    "will look better than it is, and 'Find synapses' will mostly find synapses already in the "
+                    "reference. To get new proposals, load another cell as the target.")
+            self._ensure_learner().add_reference(rs, store, direction_known=dir_known, assume_checked=all_checked,
+                                                 name=f"reference {cur}", fixed_kind=fixed)
+            n_on = sum(1 for x in rs.synapses if x["target_end"] != "none")
+            self.tab.log(f"reference cell {cur} ({name}): {len(lines)} lines, {n_on} touch the cell"
+                         + ("" if n_on > 0.7 * len(lines) else " — is this the right cell?"))
+            self.lbl_refs.setText("<br>".join(
+                f"{r.name}: {sum(1 for x in r.sess.synapses if x['target_end'] != 'none')} synapses"
+                + (f", all {r.fixed_kind}s" if r.fixed_kind else ("" if r.direction_known else ", direction unknown"))
+                + (", whole cell checked" if r.assume_checked else "")
+                for r in self.learner.references))
+            self._refresh()
+
+        if self.store is None:
+            self._with_store(lambda: self._start(job, done))
+        else:
+            self._start(job, done)
+
+    def train(self):
+        def go():
+            learner = self._ensure_learner()
+            epochs = self.sp_epochs.value()
+
+            def job(log, progress, cancelled):
+                m = learner.train(epochs=epochs, log=log, progress=progress, cancelled=cancelled)
+                os.makedirs(MODEL_DIR, exist_ok=True)
+                learner.save(self._model_path())
+                return m
+
+            def done(m):
+                self._job = None
+                self._model_text()
+                self.sp_thr.setValue(learner.suggested_threshold())
+                self._refresh()
+            self._start(job, done)
+        self._with_store(go)
+
+    def _model_text(self):
+        from ..core.synlearn import _describe
+        L = self.learner
+        if L is None or L.net is None:
+            return
+        txt = f"model trained on {L.n_train[0]} synapses and {L.n_train[1]} non-synapse spots" if L.n_train else "model loaded"
+        if L.metrics:
+            txt += "<br>tested on synapses it did not see: " + _describe(L.metrics)
+        self.lbl_model.setText(txt)
+
+    def load_model(self, path=None):
+        if not path:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load a synapse model", MODEL_DIR, "Model (*.pt)")
+        if not path:
+            return
+
+        def go():
+            try:
+                d = self._ensure_learner().load(path)
+            except Exception as e:
+                QtWidgets.QMessageBox.critical(self, "Model", f"Could not load the model:\n{e}")
+                return
+            if abs(float(d.get("band_um", self.store.band_um)) - self.store.band_um) > 1e-6:
+                self.tab.log(f"note: this model was trained with a {d.get('band_um')} µm band; set the band to match")
+            self._model_text()
+            self.sp_thr.setValue(self.learner.suggested_threshold())
+            self.tab.log(f"synapse model loaded from {path} (trained on cell {d.get('target')})")
+            self._refresh()
+        self._with_store(go)
+
+    def find(self):
+        def go():
+            L = self._ensure_learner()
+            if L.net is None and os.path.exists(self._model_path()):
+                L.load(self._model_path())
+                self._model_text()
+            mode = self.tab.sess.mode
+            kinds = {"inputs": ("input",), "outputs": ("output",)}.get(mode, ("input", "output"))
+            where, thr = self.cb_where.currentData(), self.sp_thr.value()
+
+            def job(log, progress, cancelled):
+                return L.scan(kinds=kinds, where=where, threshold=thr, progress=progress, cancelled=cancelled, log=log)
+
+            def done(c):
+                self._job = None
+                if self.cb_order.currentData() == "path":
+                    c = _order_along(c, self.tab.sess)
+                self.cands, self.idx = c, 0
+                self.tab.log(f"{len(c)} possible synapses found ({', '.join(kinds)}); review them in Neuroglancer")
+                self._show_cands()
+                self._refresh()
+            self._start(job, done)
+        self._with_store(go)
+
+    # ------------------------------------------------------------------ review
+    def review_here(self):
+        from .review_dialog import ReviewDialog
+        if getattr(self, "_dialog", None) is not None and self._dialog.isVisible():
+            self._dialog.raise_(); self._dialog.activateWindow()
+            return
+        self._dialog = ReviewDialog(self)
+        self._dialog.resize(760, 900)
+        self._dialog.show()
+
+    def _show_cands(self):
+        v = getattr(self.tab, "viewer", None)          # (not built yet while the tab is being set up)
+        if v is None:
+            return
+        v.remove_group("cand")
+        if not self.cands:
+            self.lbl_cand.setText("")
+            if self.tab.ngl is not None:
+                try:
+                    self.tab.ngl.set_candidates([])
+                except Exception:
+                    pass
+            return
+        self.idx = int(np.clip(self.idx, 0, len(self.cands) - 1))
+        c = self.cands[self.idx]
+        sure = c.get("direction_sure", 1.0)
+        col = INPUT_COLOR if c["kind"] == "input" else OUTPUT_COLOR
+        self._label_main = (f"candidate <b>{self.idx + 1}</b> of {len(self.cands)} · certainty {c['prob']:.2f} · "
+                            f"<span style='color:{col}'>{c['kind']}</span>"
+                            + (f" (direction {sure:.0%} sure)" if sure < 0.8 else "")
+                            + f" · accepted so far: {self._n_accepted}")
+        self._show_label()
+        pts = np.array([x["pos_um"] for x in self.cands])
+        v.add_points("cand", pts, CAND_COLOR, group="cand",
+                     labels=[f"{x['kind']} {x['prob']:.2f}" for x in self.cands], size=9)
+        hold = getattr(self, "_hold", False)
+        if not hold:
+            v.mark(c["pos_um"], color=CAND_COLOR, key="__cand__")
+        if self.tab.ngl is not None:
+            S = self.tab.sess
+            self.tab.ngl.set_candidates([(S.um_to_vox(x["pos_um"]), x["kind"]) for x in self.cands],
+                                        current=None if hold else self.idx, around=self.idx)
+            if not hold:
+                self.tab.ngl.go_to(S.um_to_vox(c["pos_um"]))
+
+    def _show_label(self):
+        main = getattr(self, "_label_main", "")
+        last = getattr(self, "_last_partner", "")
+        self.lbl_cand.setText(main + (f"<br><small>{last}</small>" if last else ""))
+
+    def review(self, action, from_dialog=False):
+        if action == "partner":
+            self._next_partner()
+            return
+        if not self.cands or (self.tab.ngl is None and not from_dialog):
+            return
+        self.idx = int(np.clip(self.idx, 0, len(self.cands) - 1))     # the list may have shrunk (accept/reject)
+        c = self.cands[self.idx]
+        if action == "accept" and getattr(self, "_hold", False):
+            action = "skip"                                 # Y again while looking at the accepted line: go on
+        if action == "accept":
+            self._n_accepted += 1
+            aid = f"auto{int(QtCore.QDateTime.currentMSecsSinceEpoch())}"
+            self._place_line(aid, c)
+            del self.cands[self.idx]
+            self._hold = self.ck_stay.isChecked()          # stay here until ] (the line appears in a moment)
+            if self._hold:
+                S = self.tab.sess
+                self.tab.ngl.set_candidates([(S.um_to_vox(x["pos_um"]), x["kind"]) for x in self.cands], current=None,
+                                            around=self.idx)
+                self.tab.viewer.remove("__cand__") if hasattr(self.tab.viewer, "remove") else None
+                self._label_main = (f"accepted — the line appears here in a moment · <b>J</b> next candidate "
+                                    f"({len(self.cands)} left) · accepted so far: {self._n_accepted}")
+                self._show_label()
+                self._refresh()
+                return
+        elif action in ("reject", "back") and getattr(self, "_hold", False):
+            self._hold = False                              # still looking at the accepted one: just go on
+            if action == "back":
+                self.idx = (self.idx - 1) % len(self.cands)
+        elif action == "reject":
+            self.tab.sess.rejected.append((np.asarray(c["pos_um"], float), c["kind"]))
+            self.tab._dirty = True
+            del self.cands[self.idx]
+        elif action == "skip":
+            if getattr(self, "_hold", False):               # after an accept: go to the candidate that is next now
+                self._hold = False
+            else:
+                self.idx = (self.idx + 1) % len(self.cands)
+        elif action == "back":
+            self.idx = (self.idx - 1) % len(self.cands)
+        if not self.cands:
+            self.tab.log("all candidates reviewed: train again to learn from your answers")
+        self._show_cands()
+        self._refresh()
+
+    def _place_line(self, aid, cand):
+        """Accepted candidate -> a line whose partner end sits inside the neighbouring cell (worked out in the
+        background from the segmentation); the simple line is used if that fails."""
+        import threading
+        learner = self.learner
+        cave = self.tab.ctx.cave
+
+        def work():
+            opts, i = cand.get("options") or [], int(cand.get("opt_i", 0))
+            if cand.get("manual"):                   # the partner end was clicked in the review window: keep it
+                a, b = cand["a_vox"], cand["b_vox"]
+                partner = self._partner_at(b if cand["kind"] == "output" else a)
+                opts, i = [], 0
+            elif opts:                               # partners already worked out (and maybe chosen) in the review window
+                o = opts[min(i, len(opts) - 1)]
+                a, b, partner = o["a_vox"], o["b_vox"], o["partner"]
+            else:
+                try:
+                    a, b, partner = learner.refine_line(cand)
+                except Exception:
+                    a, b, partner = cand["a_vox"], cand["b_vox"], None
+                opts, i = cand.get("options") or [], 0
+            self._last_line = dict(aid=aid, kind=cand["kind"], options=opts, i=i)
+            self._refined.put(("line", aid, a, b, partner, cand["kind"]))     # draw it now
+            what = ""
+            if partner:
+                try:                                   # the partner's type from the cell tables (cached after once)
+                    lab = cave.labels()
+                    row = lab[lab["root_id"].astype("int64") == int(partner)]
+                    if len(row):
+                        r = row.iloc[0]
+                        typ = r.get("any_type") or r.get("label") or ""
+                        what = f"{typ} [{r.get('cls', '')}]".strip()
+                    else:
+                        what = "not in the cell tables"
+                except Exception:
+                    what = ""
+            self._refined.put(("info", aid, partner, what, cand["kind"]))     # then name the partner
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_poll(self):
+        """Called by the tab's timer: review keys pressed in Neuroglancer; lines placed in the background."""
+        if self.tab.ngl is None:
+            self._drain_lines()                      # reviewing inside ChATlas: lines still arrive
+            return
+        self._drain_lines()
+        for a in self.tab.ngl.take_actions():
+            self.review(a)
+
+    def _partner_at(self, v):
+        """The cell (root ID) at one voxel, or None (the target itself, empty space, or no segmentation)."""
+        try:
+            src = self.store.source
+            v = np.round(np.asarray(v, float)[:3]).astype(int)
+            r = int(src.cells(v, v + 1)[0, 0, 0])
+            return r if r and r != int(self.tab.sess.target) else None
+        except Exception:
+            return None
+
+    def _partner_type(self, partner):
+        try:
+            lab = self.tab.ctx.cave.labels()
+            row = lab[lab["root_id"].astype("int64") == int(partner)]
+            if not len(row):
+                return "not in the cell tables"
+            r = row.iloc[0]
+            typ = r.get("any_type") or r.get("label") or ""
+            return f"{typ} [{r.get('cls', '')}]".strip()
+        except Exception:
+            return ""
+
+    def _next_partner(self):
+        L = getattr(self, "_last_line", None)
+        opts = (L or {}).get("options") or []
+        if len(opts) < 2:
+            self.tab.log("no other cell touches the target at the last accepted site: "
+                         "if the partner is still wrong, move the line's end by hand")
+            return
+        L["i"] = (L["i"] + 1) % len(opts)
+        o = opts[L["i"]]
+        try:
+            self.tab.replace_line(L["aid"], o["a_vox"], o["b_vox"])
+        except Exception as e:
+            self.tab.log(f"could not move the line: {e}")
+            return
+        what = self._partner_type(o["partner"])
+        arrow = "target → " if L["kind"] == "output" else "→ target from "
+        self._last_partner = (f"last accepted: {L['kind']}, {arrow}{o['partner']}" + (f" · {what}" if what else "")
+                              + f" · partner {L['i'] + 1} of {len(opts)} (P: next)")
+        self.tab.log(self._last_partner)
+        self._show_label()
+
+    def check_partners(self):
+        def go():
+            learner = self._ensure_learner()
+
+            def job(log, progress, cancelled):
+                return learner.check_partners(log=log, progress=progress, cancelled=cancelled)
+
+            def done(_):
+                self._job = None
+                self._refresh()
+            self._start(job, done)
+        if self.store is None:
+            self._with_store(go)
+        else:
+            go()
+
+    def _drain_lines(self):
+        while not self._refined.empty():
+            item = self._refined.get()
+            if item[0] == "line":
+                _, aid, a, b, partner, kind = item
+                try:
+                    self.tab.add_line(aid, a, b)
+                except Exception as e:
+                    self.tab.log(f"could not add the line: {e}")
+                continue
+            _, aid, partner, what, kind = item
+            if partner:
+                arrow = "target → " if kind == "output" else "→ target from "
+                self._last_partner = f"last accepted: {kind}, {arrow}{partner}" + (f" · {what}" if what else "")
+                L = getattr(self, "_last_line", None) or {}
+                n_opt = len(L.get("options") or [])
+                if n_opt > 1:
+                    self._last_partner += f" · partner {L.get('i', 0) + 1} of {n_opt}"
+            else:
+                self._last_partner = f"last accepted: {kind} (partner not found in the segmentation: check the line)"
+            self.tab.log(self._last_partner)
+            self._show_label()
+            self._refresh()
+
+    # ------------------------------------------------------------------ jobs
+    def _start(self, job, done):
+        def finished(out):
+            self.prog.setMaximum(1); self.prog.setValue(1); self.prog_lbl.setText("done")
+            done(out)
+        self._job = run_in_thread(self, job, finished, self._fail, self._progress, self.tab.log)
+        self._refresh()
+
+    def cancel(self):
+        if self._job is not None and hasattr(self._job, "cancel"):
+            self._job.cancel()
+            self.prog_lbl.setText("cancelling…")
+
+    def _progress(self, i, n, msg):
+        self.prog.setMaximum(n if n > 0 else 0); self.prog.setValue(i); self.prog_lbl.setText(msg)
+
+    def _fail(self, msg):
+        self._job = None
+        self.prog.setMaximum(1); self.prog.setValue(0); self.prog_lbl.setText("stopped")
+        self._refresh()
+        if "cancelled" in msg.splitlines()[0].lower():
+            self.tab.log("cancelled")
+            return
+        self.tab.log("ERROR: " + msg.splitlines()[0])
+        QtWidgets.QMessageBox.critical(self, "Learn synapses", msg[:3000])

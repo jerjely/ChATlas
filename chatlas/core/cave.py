@@ -36,17 +36,39 @@ class Cave:
 
     # --- labels ------------------------------------------------------------------
     def _get_table(self, table):
+        """A cell-type table from the server; a copy is kept on disk and used when the server is unreachable."""
+        import os
+        from .config import DATA_DIR
+        cache = os.path.join(DATA_DIR, "table_cache", f"{table}.pkl")
         try:
-            df = self.client.materialize.live_query(table, timestamp=self.now)
-        except Exception:
-            df = self.client.materialize.query_table(table)
+            try:
+                df = self.client.materialize.live_query(table, timestamp=self.now)
+            except Exception:
+                df = self.client.materialize.query_table(table)
+        except Exception as e:
+            if os.path.exists(cache):
+                import time
+                age = (time.time() - os.path.getmtime(cache)) / 3600
+                print(f"cell table '{table}': server unreachable ({str(e).splitlines()[0][:80]}); "
+                      f"using the copy saved {age:.0f} h ago")
+                self.offline_tables = True
+                return pd.read_pickle(cache)
+            raise RuntimeError(f"The dataset server is not reachable right now and there is no saved copy of the "
+                               f"cell table '{table}' yet. Try again in a few minutes.\n\n{str(e).splitlines()[0][:200]}")
         if "valid" in df:
             df = df[df["valid"].astype(bool)]
         pos = np.vstack(df["pt_position"].to_numpy())
-        return pd.DataFrame({"root_id": df["pt_root_id"].astype("int64").to_numpy(),
-                             "cls": df["classification_system"].astype(str).str.strip().to_numpy(),
-                             "type": df["cell_type"].astype(str).str.strip().to_numpy(),
-                             "x": pos[:, 0], "y": pos[:, 1], "z": pos[:, 2]})
+        out = pd.DataFrame({"root_id": df["pt_root_id"].astype("int64").to_numpy(),
+                            "cls": df["classification_system"].astype(str).str.strip().to_numpy(),
+                            "type": df["cell_type"].astype(str).str.strip().to_numpy(),
+                            "x": pos[:, 0], "y": pos[:, 1], "z": pos[:, 2]})
+        try:
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            out.to_pickle(cache + ".tmp")
+            os.replace(cache + ".tmp", cache)
+        except Exception:
+            pass
+        return out
 
     def labels(self, refresh=False, man_raw=None, aut_raw=None):
         """One row per root ID: manual/machine class and type, soma position (voxels)."""

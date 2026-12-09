@@ -88,16 +88,17 @@ class AnnotationSession:
         self.face_tree = cKDTree(self.face_centers)
         self.legacy_directions = {}       # directions saved by ChATlas <= 1.8.3 (set by mode, lines partner -> target)
         self.mode = "inputs"              # which progress moving advances: inputs / outputs / both
+        self.rejected = []                # proposed synapses the user rejected: [(position µm, kind)]
         self.synapses = []                # list of dicts, see classify()
         self.last_pos_um = None
         self.started = time.time()
 
     # ------------------------------------------------------------------ geometry
     def vox_to_um(self, p):
-        return np.asarray(p, float)[:3] * self.vox_nm / 1000.0
+        return np.asarray(p, float)[..., :3] * self.vox_nm / 1000.0
 
     def um_to_vox(self, p):
-        return np.asarray(p, float)[:3] * 1000.0 / self.vox_nm
+        return np.asarray(p, float)[..., :3] * 1000.0 / self.vox_nm
 
     # ------------------------------------------------------------------ progress
     def update_view(self, position_vox):
@@ -227,6 +228,7 @@ class AnnotationSession:
                 "depth_sections": self.depth_sections, "touch_um": self.touch_um, "n_vertices": int(len(self.verts)),
                 "checked_input": pack(self.checked["input"]), "checked_output": pack(self.checked["output"]),
                 "directions": self.directions, "legacy_directions": self.legacy_directions,
+                "rejected": [[float(x) for x in p] + [k] for p, k in self.rejected],
                 "fraction_input": self.fraction_checked("input"), "fraction_output": self.fraction_checked("output"),
                 "saved": time.strftime("%Y-%m-%d %H:%M:%S")}
 
@@ -238,6 +240,7 @@ class AnnotationSession:
             self.legacy_directions = {str(k): v for k, v in d.get("directions", {}).items() if v in KINDS}
         else:
             self.legacy_directions = {str(k): v for k, v in d.get("legacy_directions", {}).items() if v in KINDS}
+        self.rejected[:] = [(np.asarray(r[:3], float), r[3]) for r in d.get("rejected", []) if len(r) == 4]
         mode = d.get("mode", self.mode)
         self.mode = mode if mode in MODE_KINDS else "inputs"
         self.radius_um = float(d.get("radius_um", self.radius_um))
@@ -317,22 +320,24 @@ class MeshSlicer:
         self.zmin, self.zmax = zmin[order], zmax[order]
         self.max_extent = float((zmax - zmin).max()) if len(f) else 0.0
 
-    def section(self, z_um, center_xy=None, radius_um=None, max_segments=6000):
-        """Line segments (M, 2, 3) in µm where the plane z = z_um cuts the mesh (optionally only near center_xy)."""
+    def section(self, z_um, center_xy=None, radius_um=None, max_segments=6000, return_faces=False):
+        """Line segments (M, 2, 3) in µm where the plane z = z_um cuts the mesh (optionally only near center_xy).
+        return_faces: also the index (into self.f) of the face each segment comes from."""
         z0 = float(z_um) + 1e-4                          # 0.1 nm: avoid vertices exactly on the plane
         lo = np.searchsorted(self.zmin, z0 - self.max_extent, side="left")
         hi = np.searchsorted(self.zmin, z0, side="right")
         idx = np.arange(lo, hi)
         idx = idx[self.zmax[idx] >= z0]
+        empty = (np.zeros((0, 2, 3), np.float32), np.zeros(0, np.int64)) if return_faces else np.zeros((0, 2, 3), np.float32)
         if not len(idx):
-            return np.zeros((0, 2, 3), np.float32)
+            return empty
         tri = self.v[self.f[idx]]                        # (n, 3, 3)
         if center_xy is not None and radius_um is not None:
             c = tri[:, :, :2].mean(1)
             near = ((c - np.asarray(center_xy, np.float32)) ** 2).sum(1) <= radius_um ** 2
-            tri = tri[near]
+            tri, idx = tri[near], idx[near]
         if not len(tri):
-            return np.zeros((0, 2, 3), np.float32)
+            return empty
         tri = tri.astype(np.float64)
         d = tri[:, :, 2] - z0                            # signed distance of each vertex to the plane
         pts = []
@@ -341,14 +346,17 @@ class MeshSlicer:
             t = np.where(cross, d[:, a] / np.where(cross, d[:, a] - d[:, b], 1), 0)
             p = tri[:, a] + t[:, None] * (tri[:, b] - tri[:, a])
             pts.append((cross, p))
-        segs = []
+        segs, fids = [], []
         for (ca, pa), (cb, pb) in ((pts[0], pts[1]), (pts[1], pts[2]), (pts[2], pts[0])):
             m = ca & cb
             segs.append(np.stack([pa[m], pb[m]], 1))
+            fids.append(idx[m])
         out = np.concatenate(segs, 0) if segs else np.zeros((0, 2, 3), np.float32)
+        fid = np.concatenate(fids) if fids else np.zeros(0, np.int64)
         out[:, :, 2] = z_um
         if len(out) > max_segments:                      # keep the nearest ones
             c = out[:, :, :2].mean(1)
             ref = np.asarray(center_xy, np.float32) if center_xy is not None else c.mean(0)
-            out = out[np.argsort(((c - ref) ** 2).sum(1))[:max_segments]]
-        return out
+            keep = np.argsort(((c - ref) ** 2).sum(1))[:max_segments]
+            out, fid = out[keep], fid[keep]
+        return (out, fid) if return_faces else out

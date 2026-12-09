@@ -27,3 +27,4 @@ dependencies:
       - fastremap
       - fast-simplification
       - neuroglancer
+      - imagecodecs     # the EM is stored as JPEG XL

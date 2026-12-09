@@ -329,7 +329,7 @@ def orientation_figure(S, C, ext, colors, order):
         ax.set_yticklabels([]); ax.tick_params(labelsize=6, pad=-2)
         pd_ = r.get("p_direction_vs_partners", np.nan); pa_ = r.get("p_axis_vs_partners", np.nan)
         extra = "" if t == "all partners" else f"\nvs partners: dir p {_fmt_p(pd_)}, axis p {_fmt_p(pa_)}"
-        ax.set_title(f"{t} (n={int(r.partners)}): {r.orientation}\nvs arbor: dir p {_fmt_p(r.get('p_direction_vs_arbor', np.nan))}, "
+        ax.set_title(f"{t} (n={int(r.partners)}): {r.get('orientation', '')}\nvs arbor: dir p {_fmt_p(r.get('p_direction_vs_arbor', np.nan))}, "
                      f"axis p {_fmt_p(r.get('p_axis_vs_arbor', np.nan))}{extra}", fontsize=7)
     fig.suptitle("Direction of contacts from the soma (0° = +x, 90° = +y in dataset coordinates; types with ≥ 3 partners)\n"
                  "bars = this type, dashed = target arbor, red arrow = mean direction (length = strength)", fontsize=8)

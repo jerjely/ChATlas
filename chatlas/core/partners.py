@@ -161,10 +161,16 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
             from sklearn.preprocessing import StandardScaler
             model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=5000, C=0.5))
             n_splits = int(min(5, train.label.value_counts().min()))
-            cvp = cross_val_predict(model, train[FEATS], train.label, cv=StratifiedKFold(n_splits, shuffle=True, random_state=0))
-            R.cv_accuracy = float((cvp == train.label).mean())
-            R.cv_report = classification_report(train.label, cvp, zero_division=0)
+            cvP = cross_val_predict(model, train[FEATS], train.label, method="predict_proba",
+                                    cv=StratifiedKFold(n_splits, shuffle=True, random_state=0))
+            classes = np.unique(train.label)
+            cvp = classes[cvP.argmax(1)]
+            cvp_p = cvP.max(1)
+            truth = train.label.to_numpy()
+            R.cv_accuracy = float((cvp == truth).mean())
+            R.cv_report = classification_report(truth, cvp, zero_division=0)
             log(f"classifier: {len(train)} labelled bipolars, {len(keep)} types, cross-validated accuracy {R.cv_accuracy:.0%}")
+            R.cv_confusion = _confusion_summary(truth, cvp, cvp_p, log=log)
             model.fit(train[FEATS], train.label)
             todo = ok_p[ok_p.label.isna() | (ok_p.label != ok_p.auto_type)].dropna(subset=FEATS)
             if len(todo):
@@ -204,6 +210,35 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
     R.syn_uvw = ann[["su", "sv", "sw"]].to_numpy(float)
     log("done")
     return R
+
+
+def _confusion_summary(truth, pred, p, threshold=0.6, log=print):
+    """What the cross-validation says about the classifier's guesses: how often a guess it is sure enough of to
+    use (p >= threshold) is right, how each type fares, and which types it mixes up most."""
+    import collections
+    truth, pred, p = np.asarray(truth), np.asarray(pred), np.asarray(p)
+    used = p >= threshold
+    out = dict(n=len(truth), used=int(used.sum()),
+               acc_used=float((pred[used] == truth[used]).mean()) if used.any() else np.nan)
+    log(f"classifier, guesses it is sure of (p ≥ {threshold}): {used.mean():.0%} of cells, right {out['acc_used']:.0%} of the time "
+        f"(all guesses: right {(pred == truth).mean():.0%})")
+    rows = []
+    for t in np.unique(truth):
+        m = truth == t
+        rows.append((t, int(m.sum()), float((pred[m] == t).mean()),
+                     float((pred[m & used] == t).mean()) if (m & used).any() else np.nan))
+    rows.sort(key=lambda r: r[2])
+    log("classifier, per type (cells · right · right when sure): " + "; ".join(
+        f"{t} {n} · {acc:.0%} · " + ("–" if np.isnan(au) else f"{au:.0%}") for t, n, acc, au in rows))
+    pairs = collections.Counter()
+    for t, q in zip(truth, pred):
+        if t != q:
+            pairs[tuple(sorted((t, q)))] += 1
+    top = pairs.most_common(8)
+    if top:
+        log("classifier, most mixed up (both directions): " + "; ".join(f"{a} ↔ {b} {n}×" for (a, b), n in top))
+    out["per_type"], out["pairs"] = rows, top
+    return out
 
 
 def distances_from(R, origin_vox, s):
