@@ -73,6 +73,10 @@ class AnnotationSession:
         self.touch_um = float(touch_um)
         self.area = _vertex_area(self.verts, self.faces)
         self.checked = {k: np.zeros(len(self.verts), bool) for k in KINDS}
+        # checked by reviewing the synapse learner's proposals: scanned by the model, and every proposal there
+        # accepted or rejected. Counts as checked for progress, but is not used as 'no synapse here' in training
+        # (the model would only learn to agree with itself)
+        self.reviewed = {k: np.zeros(len(self.verts), bool) for k in KINDS}
         self.tree = cKDTree(self.verts)
         # 'does this end touch the target': against points densely sampled over the full-resolution surface
         # (vertices of the simplified display mesh can be micrometres apart along thin dendrites)
@@ -148,15 +152,46 @@ class AnnotationSession:
         m = (self.checked["input"] & self.checked["output"]) if kind == "both" else self.checked[kind]
         return float(self.area[m].sum() / max(self.area.sum(), 1e-12))
 
+    def covered(self, kind):
+        """Checked by eye or by reviewing proposals."""
+        return self.checked[kind] | self.reviewed[kind]
+
+    def fraction_covered(self, kind="input"):
+        m = self.covered(kind)
+        return float(self.area[m].sum() / max(self.area.sum(), 1e-12))
+
+    def fraction_reviewed_only(self, kind="input"):
+        m = self.reviewed[kind] & ~self.checked[kind]
+        return float(self.area[m].sum() / max(self.area.sum(), 1e-12))
+
+    def vertices_near(self, pts_um, reach_um):
+        """Vertices within reach of any of the points."""
+        pts = np.asarray(pts_um, float).reshape(-1, 3)
+        if not len(pts):
+            return np.zeros(len(self.verts), bool)
+        d, _ = cKDTree(pts).query(self.verts, distance_upper_bound=reach_um)
+        return np.isfinite(d)
+
+    def mark_reviewed(self, scanned, pending_um, kinds, reach_um=2.0):
+        """Scanned vertices with no proposal left to review within reach count as checked (by proposals).
+        Returns the number newly marked."""
+        done = scanned & ~self.vertices_near(pending_um, reach_um)
+        n = 0
+        for k in kinds:
+            n += int((done & ~self.reviewed[k]).sum())
+            self.reviewed[k] |= done
+        return n
+
     def reset_progress(self, kinds=None):
         for k in (kinds or MODE_KINDS.get(self.mode, KINDS)):
             self.checked[k][:] = False
+            self.reviewed[k][:] = False
 
     def next_unchecked(self, from_um=None):
         """Nearest part of the cell not yet checked for the active mode (µm), from the current position (or soma)."""
         m = np.zeros(len(self.verts), bool)
         for k in MODE_KINDS.get(self.mode, KINDS):
-            m |= ~self.checked[k]
+            m |= ~self.covered(k)
         todo = np.flatnonzero(m)
         if not len(todo):
             return None
@@ -227,6 +262,8 @@ class AnnotationSession:
         return {"version": 2, "target": str(self.target), "mode": self.mode, "radius_um": self.radius_um,
                 "depth_sections": self.depth_sections, "touch_um": self.touch_um, "n_vertices": int(len(self.verts)),
                 "checked_input": pack(self.checked["input"]), "checked_output": pack(self.checked["output"]),
+                "reviewed_input": pack(self.reviewed["input"]), "reviewed_output": pack(self.reviewed["output"]),
+                "covered_input": self.fraction_covered("input"), "covered_output": self.fraction_covered("output"),
                 "directions": self.directions, "legacy_directions": self.legacy_directions,
                 "rejected": [[float(x) for x in p] + [k] for p, k in self.rejected],
                 "fraction_input": self.fraction_checked("input"), "fraction_output": self.fraction_checked("output"),
@@ -253,6 +290,9 @@ class AnnotationSession:
         for k in KINDS:
             if d.get("checked_" + k):
                 self.checked[k] = unpack(d["checked_" + k])
+                ok = True
+            if d.get("reviewed_" + k):
+                self.reviewed[k] = unpack(d["reviewed_" + k])
                 ok = True
         if not ok and d.get("checked"):
             m = unpack(d["checked"])

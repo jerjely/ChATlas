@@ -68,6 +68,13 @@ class _Relay(QtCore.QObject):
             self.cb[3](msg)
 
 
+RUNNING = []          # background jobs in progress: (owner class name, job name) — checked before an update quits
+
+
+def running_jobs():
+    return list(RUNNING)
+
+
 def run_in_thread(owner, fn, on_done, on_fail=None, on_progress=None, on_log=None, *args, **kwargs):
     """Run fn(*args, log=, progress=, cancelled=) in a QThread; callbacks run in the GUI thread."""
     on_fail = on_fail or (lambda m: QtWidgets.QMessageBox.critical(owner, "Error", m[:3000]))
@@ -86,10 +93,16 @@ def run_in_thread(owner, fn, on_done, on_fail=None, on_progress=None, on_log=Non
     jobs = getattr(owner, "_jobs", [])
     jobs.append((thread, worker, relay))
     owner._jobs = jobs
+    tag = (type(owner).__name__, getattr(fn, "__name__", "job"))
+    RUNNING.append(tag)
 
     def cleanup():
         try:
             owner._jobs.remove((thread, worker, relay))
+        except ValueError:
+            pass
+        try:
+            RUNNING.remove(tag)
         except ValueError:
             pass
         relay.deleteLater()
@@ -289,6 +302,11 @@ class PlotDialog(QtWidgets.QDialog):
         else:
             lay.addWidget(canvas)
         self.fig = fig
+        try:                              # hover labels and cell toggles, where the figure has them
+            from .plot_interact import enable
+            enable(fig, canvas)
+        except Exception:
+            pass
 
 
 def hrow(*widgets):

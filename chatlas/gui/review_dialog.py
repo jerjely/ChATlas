@@ -40,7 +40,7 @@ class ReviewDialog(QtWidgets.QDialog):
             b.setFocusPolicy(QtCore.Qt.NoFocus)
             row.addWidget(b)
         help_ = QtWidgets.QLabel("<small>Y accept · N reject (only when there is no synapse) · J next · K back · "
-                                 "<b>click the partner cell</b> to move the line's end there · P: next likely partner · "
+                                 "<b>click the partner cell</b> to move the line's end there · <b>Ctrl/⌘-click or right-click</b> to move the synapse end on the target · P: next likely partner · "
                                  "&lt; &gt; (or ↑/↓, the wheel): sections · green: the target's outline · magenta: the partner cell · yellow: the proposed line "
                                  "(dot = presynaptic end)</small>")
         help_.setWordWrap(True)
@@ -161,6 +161,8 @@ class ReviewDialog(QtWidgets.QDialog):
         if c.get("options") and not c.get("manual"):
             o = c["options"][c.get("opt_i", 0)]
             c["a_vox"], c["b_vox"] = o["a_vox"], o["b_vox"]
+        if c.get("site_vox") is not None:            # synapse end placed by hand (Ctrl/⌘/right-click)
+            c["a_vox" if c["kind"] == "output" else "b_vox"] = np.asarray(c["site_vox"], float)
         self._lo = lo
         zi = int(np.clip(HALF_Z + self.dz, 0, em.shape[0] - 1))
         sl = np.ascontiguousarray(em[zi]).astype(np.uint8)
@@ -213,24 +215,35 @@ class ReviewDialog(QtWidgets.QDialog):
                            + self._partner_text(c))
 
     def _partner_text(self, c):
+        site = " · synapse end: your click" if c.get("site_vox") is not None else ""
         if c.get("manual"):
-            return " · partner end: your click (Y keeps it)"
+            return " · partner end: your click (Y keeps it)" + site
         opts = c.get("options") or []
         if not opts:
             return ""
         i = c.get("opt_i", 0)
         typ = self.panel._partner_type(opts[i]["partner"])
         return f" · partner {i + 1} of {len(opts)}: {opts[i]['partner']}" + (f" ({typ})" if typ else "") \
-            + (" · P: next" if len(opts) > 1 else "")
+            + (" · P: next" if len(opts) > 1 else "") + site
 
     def eventFilter(self, obj, ev):
-        if obj is self.img and ev.type() == QtCore.QEvent.MouseButtonPress and ev.button() == QtCore.Qt.LeftButton:
-            self._click(ev.position() if hasattr(ev, "position") else ev.pos())
-            return True
+        if obj is self.img and ev.type() == QtCore.QEvent.MouseButtonPress:
+            pos = ev.position() if hasattr(ev, "position") else ev.pos()
+            M = QtCore.Qt.KeyboardModifier
+            mods = ev.modifiers()
+            site = ev.button() == QtCore.Qt.RightButton or (ev.button() == QtCore.Qt.LeftButton and bool(
+                mods & (M.ControlModifier | M.MetaModifier | M.ShiftModifier)))
+            if site:
+                self._click(pos, site=True)          # Ctrl / ⌘ / Shift / right-click: the synapse end
+                return True
+            if ev.button() == QtCore.Qt.LeftButton:
+                self._click(pos)
+                return True
         return super().eventFilter(obj, ev)
 
-    def _click(self, pos):
-        """Move the partner end of the shown line to the clicked point (in the section shown)."""
+    def _click(self, pos, site=False):
+        """Move the partner end of the shown line to the clicked point (in the section shown); with site=True the
+        synapse end on the target instead (snapped onto the target's membrane)."""
         P = self.panel
         pix = self.img.pixmap()
         if not P.cands or self._lo is None or pix is None or pix.isNull():
@@ -242,12 +255,40 @@ class ReviewDialog(QtWidgets.QDialog):
             return
         c = P.cands[P.idx]
         v = np.array([x, y, self._zi], float) + self._lo
+        if site:
+            snapped = self._on_membrane(v)
+            if snapped is None:
+                self.lbl_z.setText(self.lbl_z.text().split(" · ")[0] + " · click on or next to the green outline (the target's membrane) "
+                                   "to move the synapse end")
+                return
+            c["site_vox"] = snapped
+            self._draw()
+            return
         if c["kind"] == "output":
             c["b_vox"] = v                     # presynaptic end stays in the target
         else:
             c["a_vox"] = v
         c["manual"] = True
         self._draw()
+
+    def _on_membrane(self, v_vox, keep_um=0.3, reach_um=1.5):
+        """The clicked point if it is on the target's membrane; else the nearest membrane point in (about) this
+        section; None if the membrane is too far. The line's end has to touch the target to count as its end."""
+        S = self.panel.tab.sess
+        p = S.vox_to_um(v_vox)
+        d, _ = S.touch_tree.query(p)
+        if d <= keep_um:
+            return np.asarray(v_vox, float)
+        dd, ii = S.touch_tree.query(p, k=64, distance_upper_bound=reach_um)
+        ok = np.isfinite(dd)
+        if not ok.any():
+            return None
+        pts = S.touch_tree.data[ii[ok]]
+        half = S.vox_nm[2] / 1000.0                     # stay in this section where possible
+        same = np.abs(pts[:, 2] - p[2]) <= half
+        pts = pts[same] if same.any() else pts
+        q = pts[np.argmin(((pts - p) ** 2).sum(1))]
+        return S.um_to_vox(q)
 
     def _tick(self):
         P = self.panel

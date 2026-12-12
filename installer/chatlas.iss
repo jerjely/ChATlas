@@ -56,7 +56,8 @@ Name: "{autodesktop}\ChATlas"; Filename: "{app}\pythonw.exe"; Parameters: "-s -m
 [Run]
 ; conda-pack: rewrite the build machine's paths inside the environment to this folder
 Filename: "{app}\Scripts\conda-unpack.exe"; WorkingDir: "{app}"; StatusMsg: "Finishing the Python environment..."; Flags: runhidden waituntilterminated
-Filename: "{app}\pythonw.exe"; Parameters: "-s -m chatlas"; WorkingDir: "{%USERPROFILE}\ChATlas"; Description: "Start ChATlas"; Flags: nowait postinstall skipifsilent
+; no skipifsilent: after a silent update (started from ChATlas's "Update now") the new version starts by itself
+Filename: "{app}\pythonw.exe"; Parameters: "-s -m chatlas"; WorkingDir: "{%USERPROFILE}\ChATlas"; Description: "Start ChATlas"; Flags: nowait postinstall
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"

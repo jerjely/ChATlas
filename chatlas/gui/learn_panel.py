@@ -229,6 +229,7 @@ class LearnPanel(QtWidgets.QWidget):
         """A new target cell was loaded."""
         self.store, self.learner, self.cands, self.idx = None, None, [], 0
         self._hold = False
+        self._scan = None
         self._job = getattr(self, "_job", None)
         self.lbl_refs.setText("no reference cells")
         self.lbl_model.setText("no model yet")
@@ -560,6 +561,17 @@ class LearnPanel(QtWidgets.QWidget):
                     c = _order_along(c, self.tab.sess)
                 self.cands, self.idx = c, 0
                 self.tab.log(f"{len(c)} possible synapses found ({', '.join(kinds)}); review them in Neuroglancer")
+                scan = getattr(L, "last_scan", None)
+                S = self.tab.sess
+                if scan is not None and len(scan["pts"]):
+                    # the scanned surface counts as checked wherever no proposal is left to review
+                    self._scan = dict(mask=S.vertices_near(scan["pts"], 0.6), kinds=scan["kinds"])
+                    n0 = sum(S.fraction_covered(k) for k in scan["kinds"])
+                    self._update_reviewed()
+                    gain = sum(S.fraction_covered(k) for k in scan["kinds"]) - n0
+                    if gain > 0.001:
+                        self.tab.log(f"{gain / len(scan['kinds']):.0%} of the cell now counts as checked by reviewing proposals "
+                                     "(scanned, nothing proposed there); the parts around each proposal follow as you accept or reject them")
                 self._show_cands()
                 self._refresh()
             self._start(job, done)
@@ -615,6 +627,16 @@ class LearnPanel(QtWidgets.QWidget):
         last = getattr(self, "_last_partner", "")
         self.lbl_cand.setText(main + (f"<br><small>{last}</small>" if last else ""))
 
+    def _update_reviewed(self):
+        """Scanned parts with no proposal left to review count as checked (paler colour)."""
+        sc = getattr(self, "_scan", None)
+        S = self.tab.sess
+        if sc is None or S is None or len(sc["mask"]) != len(S.verts):
+            return
+        pending = [x["pos_um"] for x in self.cands]
+        S.mark_reviewed(sc["mask"], pending, sc["kinds"])
+        self.tab.refresh_progress()
+
     def review(self, action, from_dialog=False):
         if action == "partner":
             self._next_partner()
@@ -630,6 +652,7 @@ class LearnPanel(QtWidgets.QWidget):
             aid = f"auto{int(QtCore.QDateTime.currentMSecsSinceEpoch())}"
             self._place_line(aid, c)
             del self.cands[self.idx]
+            self._update_reviewed()
             self._hold = self.ck_stay.isChecked()          # stay here until ] (the line appears in a moment)
             if self._hold:
                 S = self.tab.sess
@@ -649,6 +672,7 @@ class LearnPanel(QtWidgets.QWidget):
             self.tab.sess.rejected.append((np.asarray(c["pos_um"], float), c["kind"]))
             self.tab._dirty = True
             del self.cands[self.idx]
+            self._update_reviewed()
         elif action == "skip":
             if getattr(self, "_hold", False):               # after an accept: go to the candidate that is next now
                 self._hold = False
@@ -683,6 +707,11 @@ class LearnPanel(QtWidgets.QWidget):
                 except Exception:
                     a, b, partner = cand["a_vox"], cand["b_vox"], None
                 opts, i = cand.get("options") or [], 0
+            if cand.get("site_vox") is not None:     # the synapse end was placed by hand in the review window
+                if cand["kind"] == "output":
+                    a = np.asarray(cand["site_vox"], float)
+                else:
+                    b = np.asarray(cand["site_vox"], float)
             self._last_line = dict(aid=aid, kind=cand["kind"], options=opts, i=i)
             self._refined.put(("line", aid, a, b, partner, cand["kind"]))     # draw it now
             what = ""

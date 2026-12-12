@@ -60,6 +60,7 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__()
         from .gui.celltype_tab import CellTypeTab
         from .gui.partners_tab import PartnersTab
+        from .gui.compare_tab import CompareTab
         from .gui.search_tab import SearchTab
         from .gui.annotate_tab import AnnotateTab
         from .gui.cell_tab import CellTab
@@ -72,6 +73,8 @@ class MainWindow(QtWidgets.QMainWindow):
         central = QtWidgets.QWidget()
         V = QtWidgets.QVBoxLayout(central)
         V.setContentsMargins(10, 8, 10, 8)
+        from .gui.update_ui import Updater
+        self.updater = Updater(self, self.ctx.settings, self.log)
         V.addWidget(self._header())
 
         self.logbox = QtWidgets.QPlainTextEdit()
@@ -80,12 +83,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
         tabs = QtWidgets.QTabWidget()
         self.partners = PartnersTab(self.ctx, self.log)
+        self.compare = CompareTab(self.ctx, self.log)
         self.celltypes = CellTypeTab(self.ctx, self.log)
         self.search = SearchTab(self.ctx, self.log)
         self.cellview = CellTab(self.ctx, self.log)
         self.annotate = AnnotateTab(self.ctx, self.log)
         self.settings_tab = SettingsTab(self.ctx, self.log)
         tabs.addTab(self.partners, "  Synapse partners  ")
+        tabs.addTab(self.compare, "  Compare cells  ")
         tabs.addTab(self.celltypes, "  Cell types  ")
         tabs.addTab(self.search, "  Stratification search  ")
         tabs.addTab(self.cellview, "  Cell viewer  ")
@@ -102,6 +107,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.log(f"{__app_name__} {__version__} — data folder: {os.path.dirname(self.ctx.settings.mesh_cache)}")
         self.log(f"mesh cache: {self.ctx.settings.mesh_cache}")
+        self.updater.start()                         # background check for a newer release (silent when offline)
 
     def _header(self):
         w = QtWidgets.QWidget()
@@ -115,6 +121,7 @@ class MainWindow(QtWidgets.QMainWindow):
         h.addWidget(logo)
         h.addWidget(title)
         h.addStretch(1)
+        h.addWidget(self.updater.label, 0, QtCore.Qt.AlignRight | QtCore.Qt.AlignTop)
         return w
 
     def log(self, msg):
@@ -122,6 +129,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.logbox.verticalScrollBar().setValue(self.logbox.verticalScrollBar().maximum())
 
 
+
+    def close_for_update(self):
+        """Close before an update is installed: warn about work still running, then the normal close (which
+        saves an unsaved annotation session). False if the person keeps ChATlas open."""
+        from .gui.common import running_jobs
+        jobs = running_jobs()
+        if jobs:
+            names = ", ".join(sorted({o.replace("Tab", "").replace("Panel", "") for o, _ in jobs}))
+            ans = QtWidgets.QMessageBox.question(
+                self, "Update", f"ChATlas is still working ({names}).\n\nStop it and update now? "
+                                "(Choose No to let it finish and update later.)")
+            if ans != QtWidgets.QMessageBox.Yes:
+                return False
+        return self.close()
 
     def closeEvent(self, e):
         try:

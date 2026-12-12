@@ -173,6 +173,7 @@ class PartnersTab(QtWidgets.QWidget):
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "Could not read state", str(e))
             return
+        self.state_path = path
         p = self.parsed
         segs = p["segments"]
         seg_txt = ", ".join(map(str, segs)) if len(segs) <= 3 else f"{len(segs)} selected (not used for the analysis)"
@@ -181,12 +182,28 @@ class PartnersTab(QtWidgets.QWidget):
         self.lbl_state.setToolTip(", ".join(map(str, segs)))
         self.btn_run.setEnabled(len(p["lines"]) > 0)
         self.log(f"loaded state {path}: {len(p['lines'])} line annotations")
+        # analysed before with exactly these lines: show that result straight away
+        from ..core import partner_cache
+        R, when = partner_cache.load_result(partner_cache.result_key(p, self.ctx.settings)) if len(p["lines"]) else (None, None)
+        if R is not None:
+            self.lbl_state.setText(self.lbl_state.text() + f"<br><i>analysis from {when} loaded — "
+                                   "'Analyse again' redoes it with the current cell-type tables</i>")
+            self.log(f"these lines were analysed on {when}: results loaded from the cache")
+            self.btn_run.setText("Analyse again")
+            self.on_done(R)
+        else:
+            self.btn_run.setText("Analyse partners")
 
     def run(self):
         self.btn_run.setEnabled(False); self.btn_cancel.setEnabled(True)
         self.ctx.cave.refresh_time()
-        self.worker = run_in_thread(self, run_partner_pipeline, self.on_done, self.on_fail, self.on_progress, self.log,
-                                    self.parsed, self.ctx.cave, self.ctx.meshes, self.ctx.settings)
+        from ..core import partner_cache
+
+        def job(log, progress, cancelled):
+            # fresh analysis (line ends already looked up and fitted ChAT surfaces are reused from the cache)
+            return partner_cache.analyse(self.parsed, self.ctx.cave, self.ctx.meshes, self.ctx.settings, log=log,
+                                         progress=progress, cancelled=cancelled, reuse=False)[0]
+        self.worker = run_in_thread(self, job, self.on_done, self.on_fail, self.on_progress, self.log)
 
     def cancel(self):
         if getattr(self, "worker", None):
@@ -246,6 +263,13 @@ class PartnersTab(QtWidgets.QWidget):
         self.spatial = None
         acc = "" if np.isnan(R.cv_accuracy) else f", classifier CV accuracy {R.cv_accuracy:.0%}"
         self.log(f"partners: {len(P)}, types: {len(self.type_order)}{acc}")
+        try:                                  # keep it for Compare cells
+            from ..core import pooled
+            src = getattr(self, "state_path", None)
+            pooled.save_result(pooled.slim_result(R, self.ctx.settings, source=src,
+                                                  coverage=pooled.session_coverage(src) if src else {}))
+        except Exception as e:
+            self.log(f"(could not keep this cell for Compare cells: {e})")
 
     # ------------------------------------------------------------------ scene
     def draw_scene(self):

@@ -62,7 +62,8 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
             progress(0, 0, "looking up segments at both ends of every line")
         A_nm = ann[["Ax", "Ay", "Az"]].to_numpy(float) * res
         B_nm = ann[["Bx", "By", "Bz"]].to_numpy(float) * res
-        sv = cave.supervoxels_at_nm(np.vstack([A_nm, B_nm]))
+        from .partner_cache import supervoxels
+        sv = supervoxels(cave, np.vstack([A_nm, B_nm]), log=log)
         roots = cave.roots(sv)
         ann["root_A"], ann["root_B"] = roots[:len(ann)], roots[len(ann):]
     else:

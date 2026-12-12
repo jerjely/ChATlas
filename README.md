@@ -65,6 +65,21 @@ For a cell annotated with **line annotations** in Neuroglancer (one end on the t
 
 Clicking a table row copies the root ID and centres the view on that partner.
 
+Analyses are kept: loading a session whose lines were analysed before shows the results at once (**Analyse again** redoes it with the current cell-type tables). When you analyse again after adding lines, only the new line ends are looked up in the segmentation (current root IDs are still asked fresh, so proofreading is taken into account), and the ChAT surfaces are reused when the same starburst cells are involved. Caches: `~/ChATlas/partner_cache/`.
+
+## Compare cells
+
+Several annotated cells together: do they share one partner pattern, or are there groups (subtypes)? Every cell analysed in Synapse partners appears in the list; **Add annotation sessions…** analyses more at once. Name the cells, tick the ones to compare, and choose outputs or inputs, counting synapses or partner cells, by partner type or class.
+
+- **Partner profiles** – each cell's share of every partner type next to the pooled profile (heatmap and stacked bars).
+- **One pattern or subtypes?** – whether the cells differ more than if their partners had been dealt out at random (every partner cell moves with all its synapses; each cell keeps its number of partners), which partner types differ (Bonferroni) and which are shared by all cells at the same share; pairwise distances between cells (Hellinger) with tests (Holm), clustering, and a PCA map with each cell's own sampling noise (partners resampled). Cells that no test can tell apart form the candidate groups.
+- **Shared partners (convergence)** – how many partner cells are contacted by two or more of the ticked cells: for every pair, partners in common and the share of each cell's partners inside the other's dendritic field that the other contacts too, against chance (per partner type, the typed cells available in the overlap of the two fields, picked at random); per partner type, the fraction shared where fields overlap; and how many partners are contacted by 1, 2, 3 … cells.
+- **ChAT depth by cell** – where each cell's synapses are, and the median depth of each partner type per cell.
+- **Partner types** – tick the types to analyse (All / None / BC / AC / RGC buttons), coloured as everywhere else in ChATlas. Profiles and the subtype test then use shares *within* the ticked types (tick RGC: do the cells differ in which RGCs they contact?); the field statistics compare each ticked type with all other partners.
+- In the plots, hovering over a point shows the partner, which annotated cell it belongs to and its synapses; each annotated cell has its own marker, and clicking a cell in the legend hides or shows it.
+- **Where on the dendritic field** – per ticked partner type over all cells: distance from the soma as a fraction of each cell's field radius, a polar view of all partners around a common soma, and one polar panel per type. Tests for centre vs periphery, one preferred side and one preferred axis (orientation), with type labels shuffled among all partners within each cell (Bonferroni over the ticked types). Angles as in the volume: 0° = +x, 90° = +y, as in Neuroglancer's xy view.
+- The list shows how much of each cell was checked; **Export tables** writes every table.
+
 ## Cell types
 
 1. **Load cell-type tables**, choose label source (manual or manual+machine), class and type (any class: BC, AC, RGC, …).
@@ -78,13 +93,14 @@ Annotate the synapses of one cell in Neuroglancer while ChATlas tracks your prog
 
 1. **Load cell**: paste the root ID (outdated IDs are updated). An earlier session for the same cell can be continued.
 2. **Open Neuroglancer**: ChATlas starts its own Neuroglancer in your browser with the EM at full resolution, the target cell and an empty `synapses` layer (log in when it asks, as on the CAVE sites). For each synapse draw a line from the presynaptic to the postsynaptic side: **Ctrl+click** the presynaptic cell, then **Ctrl+click** the postsynaptic one. A line that starts on another cell and ends on the target is an **input**; one that starts on the target is an **output**. Lines with both or neither end on the target are flagged.
-3. Inputs and outputs have separate progress. Choose what you are **checking for** (inputs, outputs or both); as you scroll through the sections, the parts of the cell you have looked at (within the radius around the view centre and the sections above and below) are marked for that kind, with a percentage bar for each. On the 3D mesh, grey is unchecked, red is checked for inputs, blue for outputs and purple for both. Synapses appear as dots in the same colours (yellow when flagged). **Go to the next unchecked part** moves Neuroglancer there; clicking a synapse in the table jumps to it.
+3. Inputs and outputs have separate progress. Choose what you are **checking for** (inputs, outputs or both); as you scroll through the sections, the parts of the cell you have looked at (within the radius around the view centre and the sections above and below) are marked for that kind, with a percentage bar for each. On the 3D mesh, grey is unchecked, red is checked for inputs, blue for outputs and purple for both. Parts checked by reviewing the synapse learner's proposals count too and show paler (see 6); for cells reviewed that way before ChATlas tracked it, **I reviewed all proposals: mark the cell checked** does it in one go. Synapses appear as dots in the same colours (yellow when flagged). **Go to the next unchecked part** moves Neuroglancer there; clicking a synapse in the table jumps to it.
 4. Sessions save automatically (`~/ChATlas/annotation_sessions/`) as Neuroglancer states with each synapse's direction; **Analyse these synapses in Synapse partners** runs the partner analysis on them, with input and output counts per partner.
 5. **Cell-only EM** adds a Neuroglancer layer with only the target and a band around its membrane (default 0.5 µm); the rest of the EM is dimmed (slider `dim`) or hidden (`only_cell`). The cell's outline comes from its mesh (no segmentation download); the EM is downloaded in blocks and cached in `~/ChATlas/em_cache/`. **Download the EM around the whole cell** fetches it all in advance.
 6. **Learn synapses** trains a small 3D neural network on your annotations: your lines are the synapses, your rejections (and, for cells marked as fully annotated, the rest of the membrane) are the "no synapse" examples. It then proposes synapses in the parts not checked yet.
    - **Add a reference cell** (a Neuroglancer state or ChATlas session of another cell) to learn from more examples. Say what its lines are (*all outputs*, *all inputs*, *drawn presynaptic → postsynaptic* or *direction unknown*) and tick *(nearly) all synapses of this kind annotated* only if they are, so the rest of its membrane can count as "no synapse".
    - After training ChATlas reports how well the model finds synapses it did not train on (a part of each cell held out) and sets the certainty cut-off to the value that found 90 % of them.
-   - **Find synapses** scans the membrane; candidates that are parts of one synapse are merged. Review them in order along the cell or most certain first, either in Neuroglancer or in the faster **Review here** window: **Y** accept (becomes a line, presynaptic → postsynaptic), **N** reject, **J** / **K** next / back, **<** **>** (or the wheel) sections. The partner cell is outlined in magenta; **P** switches to the next likely partner and a click on the right cell moves the line's end there. Train again after each round of reviews.
+   - **Find synapses** scans the membrane; candidates that are parts of one synapse are merged. Review them in order along the cell or most certain first, either in Neuroglancer or in the faster **Review here** window: **Y** accept (becomes a line, presynaptic → postsynaptic), **N** reject, **J** / **K** next / back, **<** **>** (or the wheel) sections. The partner cell is outlined in magenta; **P** switches to the next likely partner and a click on the right cell moves the line's end there; **Ctrl/⌘-click** (or right-click) moves the synapse end on the target (it snaps onto the membrane), which also makes the training examples more precise. Train again after each round of reviews.
+   - The scanned part of the cell counts as checked (paler colour) wherever no proposal is left to review: at once where nothing was proposed, and around each proposal once you accept or reject it. Only the parts checked by eye are used as "no synapse" in training, so the model does not learn to agree with itself.
    - **Check the partner ends on lines already drawn** tests the automatic partner choice on existing lines.
    - Needs PyTorch, installed from the panel on first use (about 200–300 MB). It uses the Mac's GPU (Apple silicon) or an NVIDIA GPU when available, the CPU otherwise (keep Low Power Mode off). Models are saved in `~/ChATlas/synapse_models/`.
    - The model proposes, you decide: every synapse is still confirmed by you.
@@ -107,12 +123,23 @@ Every tab has an **Open in Neuroglancer** button. It builds a Neuroglancer state
 - In Synapse partners, direction is read from each line's description (written by the Annotate tab); lines drawn elsewhere carry none.
 - Data folder: `~/ChATlas` (Windows: `%USERPROFILE%\ChATlas`) — settings, mesh cache, outputs, `chatlas.log`.
 
+## Updating
+
+ChATlas checks GitHub for a newer release in the background when it starts (it says nothing when offline). The version is shown top-right; when a newer one exists it reads **v1.11.0 · ⬆ 1.12.0 available**, and a click checks again at any time.
+
+- **Update now** downloads the installer for your computer and installs it over this version after ChATlas has closed: on Windows silently, and ChATlas starts again by itself; on a Mac the Installer opens — click through it, then open ChATlas again.
+- Copies run from the source code download the tagged source, keep the old package as `chatlas.previous`, and restart. A git checkout is never overwritten: pull the new version with GitHub Desktop.
+- **Later** asks again at the next start; **Skip this version** does not ask again for that version (the label still shows it).
+- Before quitting, an unsaved annotation session is saved; if something is still running (a download, training or a scan) ChATlas asks first, and choosing *No* keeps it open.
+- Settings, sessions, models, the mesh cache and outputs live in `~/ChATlas` and are kept.
+- No check at all: set the environment variable `CHATLAS_NO_UPDATE_CHECK=1`.
+
 ## Releases (maintainers)
 
 Installers are built automatically by GitHub Actions (`.github/workflows/build-installers.yml`) from one conda-forge environment (package list in `installer/construct.yaml`): macOS `.pkg` files with conda **constructor**; the Windows `.exe` with **conda-pack** + **Inno Setup** (`installer/chatlas.iss`), which upgrades in place. The Windows build is test-installed twice (fresh install, then an upgrade over it) before it is published.
 
 1. Set the new version in `chatlas/__init__.py` and `pyproject.toml`.
-2. Commit, then tag and push: `git tag v1.9.0 && git push origin v1.9.0` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
+2. Commit, then tag and push: `git tag v1.11.0 && git push origin v1.11.0` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
 3. About 20–30 minutes later the release appears under **Releases** with the three installers attached.
 
 The workflow can also be started by hand from the **Actions** tab (installers are then kept as workflow artifacts for one day).

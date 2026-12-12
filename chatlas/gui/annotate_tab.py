@@ -19,6 +19,15 @@ INPUT_COLOR, OUTPUT_COLOR, PROBLEM_COLOR = "#ff3b6b", "#3aa0ff", "#ffcc00"
 BOTH_COLOR = "#" + "".join(f"{(int(INPUT_COLOR[i:i + 2], 16) + int(OUTPUT_COLOR[i:i + 2], 16)) // 2:02x}" for i in (1, 3, 5))
 
 
+def _mix(a, b, f=0.5):
+    """Colour between a and b (f = share of b)."""
+    return "#" + "".join(f"{round(int(a[i:i + 2], 16) * (1 - f) + int(b[i:i + 2], 16) * f):02x}" for i in (1, 3, 5))
+
+
+# checked by reviewing the synapse learner's proposals: the same colours, paler
+REV_INPUT, REV_OUTPUT, REV_BOTH = (_mix(c, UNCHECKED, 0.55) for c in (INPUT_COLOR, OUTPUT_COLOR, BOTH_COLOR))
+
+
 def _rgb(hexcol):
     c = QtGui.QColor(hexcol)
     return np.array([c.red(), c.green(), c.blue()], np.uint8)
@@ -97,16 +106,25 @@ class AnnotateTab(QtWidgets.QWidget):
             f"<span style='color:{UNCHECKED}'>■</span> not checked &nbsp; "
             f"<span style='color:{INPUT_COLOR}'>■</span> inputs &nbsp; "
             f"<span style='color:{OUTPUT_COLOR}'>■</span> outputs &nbsp; "
-            f"<span style='color:{BOTH_COLOR}'>■</span> both")
+            f"<span style='color:{BOTH_COLOR}'>■</span> both &nbsp; paler "
+            f"<span style='color:{REV_INPUT}'>■</span><span style='color:{REV_OUTPUT}'>■</span>: by reviewing proposals")
+        legend.setWordWrap(True)
+        legend.setToolTip("Parts the synapse learner scanned and whose proposals you have all accepted or rejected count as "
+                          "checked too (paler).\nThey are not used as 'no synapse here' when training, only the parts you checked by eye.")
         self.sp_radius = QtWidgets.QDoubleSpinBox(); self.sp_radius.setRange(0.5, 50); self.sp_radius.setValue(4.0)
         self.sp_radius.setSuffix(" µm"); self.sp_radius.setToolTip("Around the view centre, in the section plane, counts as checked")
         self.sp_depth = QtWidgets.QSpinBox(); self.sp_depth.setRange(0, 25); self.sp_depth.setValue(2)
         self.sp_depth.setSuffix(" sections"); self.sp_depth.setToolTip("Sections above and below the current one that count as checked")
         self.btn_next = QtWidgets.QPushButton("Go to the next unchecked part"); self.btn_next.setEnabled(False)
         self.btn_reset = QtWidgets.QPushButton("Reset progress"); self.btn_reset.setEnabled(False)
+        self.btn_all_reviewed = QtWidgets.QPushButton("I reviewed all proposals: mark the cell checked…")
+        self.btn_all_reviewed.setEnabled(False)
+        self.btn_all_reviewed.setToolTip("For cells whose proposals you went through before ChATlas tracked this: counts the "
+                                         "whole cell as checked by reviewing proposals,\nfor the kind(s) of the 'checking for' setting.")
+        self.lbl_cover = QtWidgets.QLabel(""); self.lbl_cover.setWordWrap(True)
         self.lbl_counts = QtWidgets.QLabel("")
         for w in (self.bar_in, self.bar_out, legend, hrow("checked around the view:", self.sp_radius, self.sp_depth), hrow(self.btn_next, self.btn_reset),
-                  self.lbl_counts):
+                  self.btn_all_reviewed, self.lbl_cover, self.lbl_counts):
             v3.addWidget(w)
         L.addWidget(g3)
 
@@ -143,6 +161,7 @@ class AnnotateTab(QtWidgets.QWidget):
         self.cb_mode.currentIndexChanged.connect(self._mode_changed)
         self.btn_next.clicked.connect(self.next_unchecked)
         self.btn_reset.clicked.connect(self.reset_progress)
+        self.btn_all_reviewed.clicked.connect(self.mark_all_reviewed)
         self.btn_save_as.clicked.connect(self.save_as)
         self.btn_partners.clicked.connect(self.to_partners)
         self.sp_radius.valueChanged.connect(self._params_changed)
@@ -242,7 +261,7 @@ class AnnotateTab(QtWidgets.QWidget):
         v.reset_view()
         self._refresh_synapses()
         self._update_progress()
-        for b in (self.btn_ngl, self.btn_next, self.btn_reset, self.btn_save_as, self.btn_partners):
+        for b in (self.btn_ngl, self.btn_next, self.btn_reset, self.btn_all_reviewed, self.btn_save_as, self.btn_partners):
             b.setEnabled(True)
         self.learn.reset()
         self.log(f"annotation target {info['root_id']} loaded ({len(vv):,} vertices); next: Open Neuroglancer")
@@ -367,16 +386,37 @@ class AnnotateTab(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------ progress
     def _colors(self):
-        ci, co = self.sess.checked["input"], self.sess.checked["output"]
-        rgb = np.tile(_rgb(UNCHECKED), (len(self.sess.verts), 1))
-        rgb[ci & ~co] = _rgb(INPUT_COLOR)
-        rgb[co & ~ci] = _rgb(OUTPUT_COLOR)
-        rgb[ci & co] = _rgb(BOTH_COLOR)
+        S = self.sess
+        rgb = np.tile(_rgb(UNCHECKED), (len(S.verts), 1))
+        # paler first (reviewed proposals), then checked by eye on top
+        for (ci, co), (c_in, c_out, c_both) in (((S.covered("input"), S.covered("output")), (REV_INPUT, REV_OUTPUT, REV_BOTH)),
+                                                ((S.checked["input"], S.checked["output"]), (INPUT_COLOR, OUTPUT_COLOR, BOTH_COLOR))):
+            rgb[ci & ~co] = _rgb(c_in)
+            rgb[co & ~ci] = _rgb(c_out)
+            rgb[ci & co] = _rgb(c_both)
         return rgb
 
+    def refresh_progress(self):
+        """Recolour the cell and update the bars (after progress changed outside the Neuroglancer polling)."""
+        if self.sess is None:
+            return
+        self.viewer.update_rgb("target", self._colors())
+        self._update_progress()
+        self._dirty = True
+
     def _update_progress(self):
-        self.bar_in.setValue(int(round(self.sess.fraction_checked("input") * 1000)))
-        self.bar_out.setValue(int(round(self.sess.fraction_checked("output") * 1000)))
+        S = self.sess
+        self.bar_in.setValue(int(round(S.fraction_covered("input") * 1000)))
+        self.bar_out.setValue(int(round(S.fraction_covered("output") * 1000)))
+        parts = []
+        for k, label in (("input", "inputs"), ("output", "outputs")):
+            eye, rev = S.fraction_checked(k), S.fraction_reviewed_only(k)
+            if rev > 0.0005:
+                parts.append(f"{label}: {eye:.0%} by eye + {rev:.0%} by reviewing proposals")
+        pending = len(getattr(self.learn, "cands", []) or [])
+        if pending:
+            parts.append(f"{pending} proposals still to review")
+        self.lbl_cover.setText(" · ".join(parts))
         n_in, n_out, n_bad = self.sess.counts()
         self.lbl_counts.setText(f"{n_in} inputs · {n_out} outputs" + (f" · <span style='color:{PROBLEM_COLOR}'>{n_bad} need a look</span>"
                                                                      if n_bad else ""))
@@ -404,6 +444,23 @@ class AnnotateTab(QtWidgets.QWidget):
             self.ngl.go_to(self.sess.um_to_vox(p))
         else:
             self.log(f"next unchecked part at {np.round(self.sess.um_to_vox(p)).astype(int).tolist()} (voxels)")
+
+    def mark_all_reviewed(self):
+        if self.sess is None:
+            return
+        from ..core.annotate import MODE_KINDS
+        kinds = MODE_KINDS.get(self.sess.mode, ("input",))
+        what = " and ".join(k + "s" for k in kinds)
+        if QtWidgets.QMessageBox.question(
+                self, "Mark as checked",
+                f"Count the whole cell as checked for {what} by reviewing the synapse learner's proposals?\n\n"
+                "Do this only if you went through all proposals over the whole cell. It is used for progress; "
+                "training still uses only the parts you checked by eye as 'no synapse here'.") != QtWidgets.QMessageBox.Yes:
+            return
+        for k in kinds:
+            self.sess.reviewed[k][:] = True
+        self.refresh_progress()
+        self.log(f"whole cell counted as checked for {what} by reviewing proposals")
 
     def reset_progress(self):
         if self.sess is None:

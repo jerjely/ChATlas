@@ -89,6 +89,25 @@ def _local_surface(c, sigma, step):
     return gu, gv, W
 
 
+class GridSurface:
+    """Depth of a ChAT surface at (u, v): interpolated on the fitted grid, holding the edge value outside it.
+    A class rather than a closure so a fitted frame can be saved and loaded again."""
+
+    def __init__(self, gu, gv, W):
+        self.gu, self.gv, self.W = gu, gv, W
+        self.interp = RegularGridInterpolator((gu, gv), W, bounds_error=False, fill_value=None)
+
+    def __call__(self, uu, vv):
+        gu, gv = self.gu, self.gv
+        return self.interp(np.column_stack([np.clip(np.ravel(uu), gu[0], gu[-1]), np.clip(np.ravel(vv), gv[0], gv[-1])]))
+
+    def __getstate__(self):
+        return dict(gu=self.gu, gv=self.gv, W=self.W)
+
+    def __setstate__(self, d):
+        self.__init__(d["gu"], d["gv"], d["W"])
+
+
 def _fit_surface(P, s):
     u, v, w = P.T
     poly, _ = _robust_poly(_column_peaks(u, v, w, s.grid_um, s.min_pts_per_bin), s.poly_deg)
@@ -99,10 +118,9 @@ def _fit_surface(P, s):
     gu, gv, W = _local_surface(c2, s.smooth_um, s.grid_um)
     GU, GV = np.meshgrid(gu, gv, indexing="ij")
     W = np.where(np.isnan(W), poly(GU.ravel(), GV.ravel()).reshape(W.shape), W)
-    interp = RegularGridInterpolator((gu, gv), W, bounds_error=False, fill_value=None)
     # outside the fitted grid, hold the edge value instead of extrapolating its slope (a small tilt at the
     # edge would otherwise become a large depth error a few hundred µm away)
-    surf = lambda uu, vv: interp(np.column_stack([np.clip(np.ravel(uu), gu[0], gu[-1]), np.clip(np.ravel(vv), gv[0], gv[-1])]))
+    surf = GridSurface(gu, gv, W)
     resid = c2[:, 2] - surf(c2[:, 0], c2[:, 1])
     return surf, c2, float(np.sqrt(np.mean(resid**2)))
 
@@ -131,6 +149,15 @@ class ChatFrame:
         self.singular_values = sv
         self.surf_on, self.cols_on, self.rms_on = _fit_surface(self.to_uvw(on_pts_um), s)
         self.surf_off, self.cols_off, self.rms_off = _fit_surface(self.to_uvw(off_pts_um), s)
+        self._tri_on, self._tri_off = Delaunay(self.cols_on[:, :2]), Delaunay(self.cols_off[:, :2])
+
+    def __getstate__(self):
+        d = self.__dict__.copy()
+        d.pop("_tri_on", None); d.pop("_tri_off", None)       # rebuilt on load
+        return d
+
+    def __setstate__(self, d):
+        self.__dict__.update(d)
         self._tri_on, self._tri_off = Delaunay(self.cols_on[:, :2]), Delaunay(self.cols_off[:, :2])
 
     def to_uvw(self, P):
@@ -257,6 +284,13 @@ def fit_frame_from_sacs(labels, query_xy_vox, meshes, s, log=None, progress=None
         raise RuntimeError("No labelled ON or OFF SACs found (check the label names 'ON SAC' / 'OFF SAC').")
     if log:
         log(f"SACs for the ChAT surfaces: ON {len(on)}, OFF {len(off)}")
+    from . import partner_cache
+    fkey = partner_cache.frame_key(list(on.root_id), list(off.root_id), s)
+    frame = partner_cache.load_frame(fkey)
+    if frame is not None:
+        if log:
+            log("ChAT surfaces: same starbursts as before, fit loaded from the cache. " + frame.summary())
+        return frame
     avail = meshes.ensure(list(on.root_id) + list(off.root_id), progress=progress, log=log, cancelled=cancelled)
     on_pts, off_pts = [], []
     n_all = len(avail)
@@ -276,4 +310,5 @@ def fit_frame_from_sacs(labels, query_xy_vox, meshes, s, log=None, progress=None
     frame = ChatFrame(on_pts, off_pts, s)
     if log:
         log(frame.summary())
+    partner_cache.save_frame(fkey, frame)
     return frame

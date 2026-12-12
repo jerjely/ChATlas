@@ -362,7 +362,9 @@ class SynapseLearner:
         _, first = np.unique(g, axis=0, return_index=True)
         pts = surf[np.sort(first)]
         if where == "unchecked":
-            ch = self._checked_at(pts)
+            # skip what was checked by eye or by reviewing earlier proposals
+            _, vi = S.tree.query(pts)
+            ch = np.stack([S.covered(k)[vi] for k in KINDS], 1)
             sel = np.zeros(len(pts), bool)
             for k in kinds:
                 sel |= ~ch[:, KINDS.index(k)]
@@ -370,12 +372,18 @@ class SynapseLearner:
         # skip places already annotated or rejected
         avoid = [S.vox_to_um(s["a_vox"]) for s in S.synapses] + [S.vox_to_um(s["b_vox"]) for s in S.synapses] + \
                 [p for p, _ in self.rejected]
+        skipped = pts[:0]                       # next to a line or a rejection: reviewed already
         if avoid and len(pts):
             from scipy.spatial import cKDTree
             d, _ = cKDTree(np.asarray(avoid)).query(pts)
-            pts = pts[d > nms_um]
+            # an existing line (or rejection) covers its synapse: stay 1 µm clear of it, the reach within which
+            # proposals count as parts of one synapse, so already annotated synapses are not proposed again
+            near = d <= max(nms_um, 1.0)
+            skipped = pts[near]
+            pts = pts[~near]
         log(f"synapse learner: scoring {len(pts):,} membrane points")
         probs = np.zeros((len(pts), 2))
+        scored = np.zeros(len(pts), bool)
         chunk = 4000
         # go block by block so the downloads stay local
         vox = S.um_to_vox(pts)
@@ -400,10 +408,13 @@ class SynapseLearner:
                 fut.result()
             fut = ahead.submit(fetch, order[starts[n + 1]:starts[n + 1] + chunk]) if n + 1 < len(starts) else None
             X = self.patches(vox[ii], progress=None, cancelled=cancelled)
-            probs[ii] = self.predict(X)
             if cancelled():
                 break
+            probs[ii] = self.predict(X)
+            scored[ii] = True
         ahead.shutdown(wait=False, cancel_futures=True)
+        # what the model looked at (all of it unless cancelled): becomes 'checked' once its proposals are reviewed
+        self.last_scan = dict(pts=np.vstack([skipped, pts[scored]]), kinds=tuple(kinds), threshold=float(threshold))
         # presence = input or output (only the kinds the model learnt); direction = the likelier of those
         learnt = [KINDS.index(k) for k in (getattr(self, "kinds_learnt", None) or KINDS)]
         pl = probs.copy()
