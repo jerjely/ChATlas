@@ -202,7 +202,8 @@ def restart_command(argv=None):
 def installer_command(path, platform=None):
     platform = sys.platform if platform is None else platform
     if platform.startswith("win"):
-        return [path, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"]
+        # /RESTARTAPP: the installer starts the new ChATlas when it is done (see installer/chatlas.iss)
+        return [path, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RESTARTAPP"]
     return ["open", path]
 
 

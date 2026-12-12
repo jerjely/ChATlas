@@ -125,7 +125,7 @@ Every tab has an **Open in Neuroglancer** button. It builds a Neuroglancer state
 
 ## Updating
 
-ChATlas checks GitHub for a newer release in the background when it starts (it says nothing when offline). The version is shown top-right; when a newer one exists it reads **v1.11.0 · ⬆ 1.12.0 available**, and a click checks again at any time.
+ChATlas checks GitHub for a newer release in the background when it starts (it says nothing when offline). The version is shown top-right; when a newer one exists it reads **v1.11.1 · ⬆ 1.12.0 available**, and a click checks again at any time.
 
 - **Update now** downloads the installer for your computer and installs it over this version after ChATlas has closed: on Windows silently, and ChATlas starts again by itself; on a Mac the Installer opens — click through it, then open ChATlas again.
 - Copies run from the source code download the tagged source, keep the old package as `chatlas.previous`, and restart. A git checkout is never overwritten: pull the new version with GitHub Desktop.
@@ -139,7 +139,7 @@ ChATlas checks GitHub for a newer release in the background when it starts (it s
 Installers are built automatically by GitHub Actions (`.github/workflows/build-installers.yml`) from one conda-forge environment (package list in `installer/construct.yaml`): macOS `.pkg` files with conda **constructor**; the Windows `.exe` with **conda-pack** + **Inno Setup** (`installer/chatlas.iss`), which upgrades in place. The Windows build is test-installed twice (fresh install, then an upgrade over it) before it is published.
 
 1. Set the new version in `chatlas/__init__.py` and `pyproject.toml`.
-2. Commit, then tag and push: `git tag v1.11.0 && git push origin v1.11.0` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
+2. Commit, then tag and push: `git tag v1.11.1 && git push origin v1.11.1` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
 3. About 20–30 minutes later the release appears under **Releases** with the three installers attached.
 
 The workflow can also be started by hand from the **Actions** tab (installers are then kept as workflow artifacts for one day).

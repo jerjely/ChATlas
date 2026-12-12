@@ -56,13 +56,20 @@ Name: "{autodesktop}\ChATlas"; Filename: "{app}\pythonw.exe"; Parameters: "-s -m
 [Run]
 ; conda-pack: rewrite the build machine's paths inside the environment to this folder
 Filename: "{app}\Scripts\conda-unpack.exe"; WorkingDir: "{app}"; StatusMsg: "Finishing the Python environment..."; Flags: runhidden waituntilterminated
-; no skipifsilent: after a silent update (started from ChATlas's "Update now") the new version starts by itself
-Filename: "{app}\pythonw.exe"; Parameters: "-s -m chatlas"; WorkingDir: "{%USERPROFILE}\ChATlas"; Description: "Start ChATlas"; Flags: nowait postinstall
+Filename: "{app}\pythonw.exe"; Parameters: "-s -m chatlas"; WorkingDir: "{%USERPROFILE}\ChATlas"; Description: "Start ChATlas"; Flags: nowait postinstall skipifsilent
+; ChATlas's "Update now" runs this installer silently with /RESTARTAPP: then the new version starts by itself.
+; (A plain silent install, e.g. the CI smoke test, does not start it.)
+Filename: "{app}\pythonw.exe"; Parameters: "-s -m chatlas"; WorkingDir: "{%USERPROFILE}\ChATlas"; Flags: nowait; Check: RestartRequested
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
 
 [Code]
+function RestartRequested(): Boolean;
+begin
+  Result := Pos('/RESTARTAPP', UpperCase(GetCmdTail())) > 0;
+end;
+
 { Versions up to 1.6.x were installed with a different installer into %USERPROFILE%\ChATlas-app.
   Remove that copy (and its shortcuts) so only this one is left. }
 procedure RemoveOldInstall();
