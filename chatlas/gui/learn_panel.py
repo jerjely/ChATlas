@@ -591,8 +591,13 @@ class LearnPanel(QtWidgets.QWidget):
                     "The reference is the same cell as the target. Training works, but the test on held-out synapses "
                     "will look better than it is, and 'Find synapses' will mostly find synapses already in the "
                     "reference. To get new proposals, load another cell as the target.")
-            self._ensure_learner().add_reference(rs, store, direction_known=dir_known, assume_checked=all_checked,
-                                                 name=f"reference {cur}", fixed_kind=fixed)
+            L = self._ensure_learner()
+            same = [r for r in L.references if str(r.sess.target) == str(cur)]
+            if same:                                   # the same cell twice would count its synapses twice
+                L.references = [r for r in L.references if r not in same]
+                self.tab.log(f"reference cell {cur} was already added: the earlier copy is replaced by this one")
+            L.add_reference(rs, store, direction_known=dir_known, assume_checked=all_checked,
+                            name=f"reference {cur}", fixed_kind=fixed)
             n_on = sum(1 for x in rs.synapses if x["target_end"] != "none")
             self.tab.log(f"reference cell {cur} ({name}): {len(lines)} lines, {n_on} touch the cell"
                          + ("" if n_on > 0.7 * len(lines) else " — is this the right cell?"))
