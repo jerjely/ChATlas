@@ -157,12 +157,13 @@ jobs:
           # pretend an older version is installed: the new one must install next to it and then remove it
           for d in /Library ~/Library /var/root/Library; do sudo mkdir -p "$d/chatlas-app/conda-meta" || true; done
           sudo installer -pkg "$PKG" -target /
-          LAUNCHER=$(ls /Applications/ChATlas.app/Contents/MacOS/ChATlas ~/Applications/ChATlas.app/Contents/MacOS/ChATlas 2>/dev/null | head -1)
+          # the app is in one of the two folders: ls fails for the other, which must not end the step
+          LAUNCHER=$( (ls /Applications/ChATlas.app/Contents/MacOS/ChATlas ~/Applications/ChATlas.app/Contents/MacOS/ChATlas 2>/dev/null || true) | head -1)
           echo "launcher: $LAUNCHER"; cat "$LAUNCHER" || true
           # the launcher's last line is: exec "<prefix>/bin/python" -m chatlas  (prefix depends on who ran the installer)
           PY=$(sed -n 's/^exec "\(.*\)" \(-s \)\{0,1\}-m chatlas$/\1/p' "$LAUNCHER" 2>/dev/null)
           if [[ -z "$PY" || ! -x "$PY" ]]; then
-            PY=$(ls -d /Library/chatlas-app*/bin/python ~/Library/chatlas-app*/bin/python /var/root/Library/chatlas-app*/bin/python 2>/dev/null | head -1)
+            PY=$( (ls -d /Library/chatlas-app*/bin/python ~/Library/chatlas-app*/bin/python /var/root/Library/chatlas-app*/bin/python 2>/dev/null || true) | head -1)
           fi
           echo "installed python: $PY"
           OLD="$(dirname "$(dirname "$(dirname "$PY")")")/chatlas-app"

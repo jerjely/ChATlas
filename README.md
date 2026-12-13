@@ -106,6 +106,26 @@ Annotate the synapses of one cell in Neuroglancer while ChATlas tracks your prog
    - The model proposes, you decide: every synapse is still confirmed by you.
 7. When the dataset's servers are down, sessions, cell tables and the EM already downloaded still work (offline mode); downloads that get no answer time out and are retried.
 
+## Synapse networks (yours and shared)
+
+Every synapse-finding network has a name. **Annotate → Networks…** lists them all in one place:
+
+- **Shared networks** published by the maintainer in [jerjely/ChATlas-models](https://github.com/jerjely/ChATlas-models), e.g. *w45 inhibitory*, with their version, what they were trained on and how well they did on synapses held back from training.
+- **Your own networks**, one per cell you trained on. A network trained from scratch is called *cell <id>* until you rename it.
+
+Use any of them the same way. **Load** it, then *Find synapses*. A shared network that isn't on your computer yet is downloaded first, and checked against its SHA-256.
+
+**Load and retrain on this cell** ticks *retrain the loaded network (fine-tune)*. *Train* then adapts it to your annotations instead of starting from zero. The result is **your own network with a new name**, e.g. *w45 inhibitory (tuned on 7205…)*, and it records which version it came from. The shared one stays exactly as published. Your own networks can be renamed (**Rename…**), but not to a shared network's name.
+
+When a new shared network, or a new version of one (*a new version of w45 inhibitory*), is published, ChATlas tells you once at start-up and offers to download it. Shared downloads go to `~/ChATlas/synapse_models/shared/`, and only the newest version of each is kept. Your own networks are never touched.
+
+**Publishing (maintainer only).** Only someone with write access to `jerjely/ChATlas-models` can publish; GitHub enforces this. One-time setup:
+1. Create the public repository `jerjely/ChATlas-models` on GitHub (an empty README is enough).
+2. Create a *fine-grained personal access token* (GitHub → Settings → Developer settings) with access to **only that repository** and **Contents: Read and write**.
+3. In ChATlas: **Annotate → Networks… → Publishing…**, paste the token, Save. It is stored in `~/ChATlas/github_token`, readable only by you (or set `CHATLAS_GITHUB_TOKEN`). Never commit it.
+
+**Publish…** uploads one of your networks under a name. An existing shared name (e.g. *w45 inhibitory*) makes its next version and everyone is told. A new name makes a new shared network. A network you retrained from a shared one is offered as that network's next version by default. Older ChATlas versions (before 1.12.0) do not see shared networks.
+
 ## Tables, 3D views and colours
 
 - **Tables** (Synapse partners, Stratification search, Cell types) have a **3D** tick box per cell. **Select all / Select none** act on the rows listed; the filter above the table narrows them by class (BC / AC / RGC / other) and type. **Show selected in 3D** loads the ticked cells and shows exactly those.
@@ -125,7 +145,7 @@ Every tab has an **Open in Neuroglancer** button. It builds a Neuroglancer state
 
 ## Updating
 
-ChATlas checks GitHub for a newer release in the background when it starts (it says nothing when offline). The version is shown top-right; when a newer one exists it reads **v1.11.1 · ⬆ 1.12.0 available**, and a click checks again at any time.
+ChATlas checks GitHub for a newer release in the background when it starts (it says nothing when offline). The version is shown top-right; when a newer one exists it reads **v1.12.0 · ⬆ 1.13.0 available**, and a click checks again at any time.
 
 - **Update now** downloads the installer for your computer and installs it over this version after ChATlas has closed: on Windows silently, and ChATlas starts again by itself; on a Mac the Installer opens — click through it, then open ChATlas again.
 - Copies run from the source code download the tagged source, keep the old package as `chatlas.previous`, and restart. A git checkout is never overwritten: pull the new version with GitHub Desktop.
@@ -139,7 +159,7 @@ ChATlas checks GitHub for a newer release in the background when it starts (it s
 Installers are built automatically by GitHub Actions (`.github/workflows/build-installers.yml`) from one conda-forge environment (package list in `installer/construct.yaml`): macOS `.pkg` files with conda **constructor**; the Windows `.exe` with **conda-pack** + **Inno Setup** (`installer/chatlas.iss`), which upgrades in place. The Windows build is test-installed twice (fresh install, then an upgrade over it) before it is published.
 
 1. Set the new version in `chatlas/__init__.py` and `pyproject.toml`.
-2. Commit, then tag and push: `git tag v1.11.1 && git push origin v1.11.1` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
+2. Commit, then tag and push: `git tag v1.12.0 && git push origin v1.12.0` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
 3. About 20–30 minutes later the release appears under **Releases** with the three installers attached.
 
 The workflow can also be started by hand from the **Actions** tab (installers are then kept as workflow artifacts for one day).

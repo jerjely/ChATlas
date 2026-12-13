@@ -246,12 +246,12 @@ class SynapseLearner:
         ex = (np.array(patches.shape[2:][::-1]) - PATCH) // 2
         return patches[:, :, ex[2]:ex[2] + PATCH[2], ex[1]:ex[1] + PATCH[1], ex[0]:ex[0] + PATCH[0]].astype(np.float32) / 255
 
-    def _fit(self, X, Y, K, P, A, epochs, log, progress, cancelled, rng, start=0, total=None, net=None):
+    def _fit(self, X, Y, K, P, A, epochs, log, progress, cancelled, rng, start=0, total=None, net=None, lr=1e-3):
         import torch
         dev = self.device or best_device()
         net = net or make_net()
         net.to(dev).train()
-        opt = torch.optim.AdamW(net.parameters(), lr=1e-3, weight_decay=1e-4)
+        opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-4)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
         pos, neg = np.flatnonzero(P), np.flatnonzero(~P)
         bs = 32
@@ -298,11 +298,29 @@ class SynapseLearner:
                 out.append(torch.sigmoid(self.net(xb)).cpu().numpy())
         return np.concatenate(out) if out else np.zeros((0, 2))
 
-    def train(self, epochs=40, log=print, progress=None, cancelled=lambda: False, seed=0):
+    def train(self, epochs=40, log=print, progress=None, cancelled=lambda: False, seed=0, finetune=False):
         """Train with a spatial hold-out (the last 20 % of the synapses along the cell's longest axis) to measure
-        how well it finds synapses it has not seen, then go on training on everything. Returns the metrics."""
+        how well it finds synapses it has not seen, then go on training on everything. Returns the metrics.
+        finetune: start from the model loaded now (e.g. a shared one) instead of from scratch, at a lower learning
+        rate, so it keeps what it learnt and adapts to these annotations."""
         import torch
+        from .model_library import tuned_name
         torch.manual_seed(seed)
+        base = None
+        if finetune and self.net is not None:
+            base = {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()}
+            log("synapse learner: starting from the loaded model (fine-tuning)")
+        prev_name, prev_shared, own_name = getattr(self, "name", None), getattr(self, "shared_from", None), None
+        if base is None:
+            # trained from scratch: keeps the name this cell's own network already had, if it was renamed
+            own_name = getattr(self, "own_name", None)
+
+        def fresh():
+            net = make_net()
+            if base is not None:
+                net.load_state_dict(base)
+            return net
+        lr = 3e-4 if base is not None else 1e-3
         rng = np.random.default_rng(seed)
         parts = []
         for d in [self.target] + self.references:
@@ -331,7 +349,8 @@ class SynapseLearner:
         metrics = {}
         total = epochs + epochs // 2
         if (H & P).sum() >= 3 and (~H & P).sum() >= 8:
-            net = self._fit(X[~H], Y[~H], K[~H], P[~H], A[~H], epochs, log, progress, cancelled, rng, total=total)
+            net = self._fit(X[~H], Y[~H], K[~H], P[~H], A[~H], epochs, log, progress, cancelled, rng, total=total,
+                            net=fresh(), lr=lr)
             self.net = net
             ph = self.predict(X[H])
             if not np.all(np.isfinite(ph)) or np.ptp(ph) < 1e-4:
@@ -340,11 +359,23 @@ class SynapseLearner:
             metrics = _metrics(ph, Y[H], K[H], P[H], A[H])
             metrics["n_holdout_synapses"] = int((H & P).sum())
             log("synapse learner, on synapses it did not train on: " + _describe(metrics))
-            self.net = self._fit(X, Y, K, P, A, epochs // 2, log, progress, cancelled, rng, start=epochs, total=total, net=net)
+            self.net = self._fit(X, Y, K, P, A, epochs // 2, log, progress, cancelled, rng, start=epochs, total=total, net=net,
+                                 lr=lr)
         else:
             log("synapse learner: too few synapses for a hold-out test; training on all of them")
-            self.net = self._fit(X, Y, K, P, A, epochs, log, progress, cancelled, rng)
+            self.net = self._fit(X, Y, K, P, A, epochs, log, progress, cancelled, rng, net=fresh(), lr=lr)
         self.metrics = metrics
+        # The result is the person's own network, never the published one: it gets a name of its own.
+        target = self.sess.target
+        if base is not None:
+            self.based_on = dict(name=prev_shared.get("name") if prev_shared else prev_name,
+                                 version=prev_shared.get("version") if prev_shared else None,
+                                 shared=bool(prev_shared))
+            self.name = tuned_name(self.based_on["name"] or f"cell {target}", target)
+        else:
+            self.based_on = None
+            self.name = own_name or f"cell {target}"
+        self.shared_from = None
         self.n_train = (int(P.sum()), int((~P).sum()))
         return metrics
 
@@ -533,7 +564,11 @@ class SynapseLearner:
         torch.save({"state": self.net.state_dict(), "patch": PATCH.tolist(), "vox_nm": list(map(float, self.sess.vox_nm)),
                     "band_um": self.store.band_um, "metrics": self.metrics, "n_train": self.n_train,
                     "kinds_learnt": getattr(self, "kinds_learnt", list(KINDS)),
-                    "target": str(self.sess.target)}, path)
+                    "target": str(self.sess.target),
+                    "cells": [str(self.sess.target)] + [str(r.sess.target) for r in self.references],
+                    "shared": getattr(self, "shared_from", None),
+                    "name": getattr(self, "name", None) or f"cell {self.sess.target}",
+                    "based_on": getattr(self, "based_on", None)}, path)
 
     def load(self, path):
         import torch
@@ -546,6 +581,10 @@ class SynapseLearner:
         self.metrics = d.get("metrics")
         self.n_train = d.get("n_train")
         self.kinds_learnt = d.get("kinds_learnt", list(KINDS))
+        self.shared_from = d.get("shared")          # set only on a network exactly as it was published
+        from .model_library import network_name
+        self.name = network_name(d)
+        self.based_on = d.get("based_on")           # the network it was retrained from, if any
         return d
 
 

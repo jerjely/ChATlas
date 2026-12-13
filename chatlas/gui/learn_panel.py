@@ -160,8 +160,13 @@ class LearnPanel(QtWidgets.QWidget):
         self.ck_gpu.setChecked(QtCore.QSettings("ChATlas", "ChATlas").value("learn/gpu", "true") == "true")
         self.ck_gpu.setToolTip("Much faster. Untick if training fails or the model does not learn: the CPU always works.")
         self.ck_gpu.toggled.connect(lambda on: QtCore.QSettings("ChATlas", "ChATlas").setValue("learn/gpu", "true" if on else "false"))
-        self.btn_load_model = QtWidgets.QPushButton("Load a model…")
-        self.btn_load_model.setToolTip("Use a model trained on another cell (e.g. one of the same type)")
+        self.btn_networks = QtWidgets.QPushButton("Networks…")
+        self.btn_networks.setToolTip("Your networks and the shared ones (e.g. 'w45 inhibitory'): load one to find synapses, "
+                                     "or retrain it on this cell")
+        self.ck_finetune = QtWidgets.QCheckBox("retrain the loaded network (fine-tune)")
+        self.ck_finetune.setToolTip("Train adapts the loaded network (e.g. a shared one) to this cell's annotations instead "
+                                    "of starting from zero. The result is your own network with a new name, e.g. "
+                                    "'w45 inhibitory (tuned on <cell>)'; the shared one is not changed")
         self.prog = QtWidgets.QProgressBar(); self.prog_lbl = QtWidgets.QLabel("")
         self.lbl_model = QtWidgets.QLabel("no model yet"); self.lbl_model.setWordWrap(True)
         self.cb_where = QtWidgets.QComboBox()
@@ -201,7 +206,8 @@ class LearnPanel(QtWidgets.QWidget):
         self.btn_check_partners.setToolTip("Tests how often the automatic partner end lands in the right cell, on 40 lines "
                                            "of each reference cell and of this cell (needs the segmentation server)")
         for w in (self.lbl_torch, self.btn_torch, how, hrow(self.btn_ref), self.lbl_refs,
-                  hrow(self.sp_epochs, self.btn_train, self.btn_cancel), self.ck_gpu, hrow(self.btn_load_model), self.prog, self.prog_lbl,
+                  hrow(self.sp_epochs, self.btn_train, self.btn_cancel), self.ck_finetune, self.ck_gpu,
+                  hrow(self.btn_networks), self.prog, self.prog_lbl,
                   self.lbl_model, hrow(self.cb_where, self.sp_thr), self.cb_order, self.ck_local, self.btn_find, self.lbl_cand,
                   self.btn_here, hrow(self.btn_back, self.btn_acc, self.btn_rej, self.btn_skip), self.btn_partner, self.ck_stay,
                   self.btn_check_partners):
@@ -214,7 +220,7 @@ class LearnPanel(QtWidgets.QWidget):
         self.btn_ref.clicked.connect(self.add_reference)
         self.btn_train.clicked.connect(self.train)
         self.btn_cancel.clicked.connect(self.cancel)
-        self.btn_load_model.clicked.connect(self.load_model)
+        self.btn_networks.clicked.connect(self.networks)
         self.btn_find.clicked.connect(self.find)
         self.btn_acc.clicked.connect(lambda: self.review("accept"))
         self.btn_rej.clicked.connect(lambda: self.review("reject"))
@@ -229,6 +235,8 @@ class LearnPanel(QtWidgets.QWidget):
         """A new target cell was loaded."""
         self.store, self.learner, self.cands, self.idx = None, None, [], 0
         self._hold = False
+        if hasattr(self, "ck_finetune"):
+            self.ck_finetune.setChecked(False)
         self._scan = None
         self._job = getattr(self, "_job", None)
         self.lbl_refs.setText("no reference cells")
@@ -237,7 +245,7 @@ class LearnPanel(QtWidgets.QWidget):
         self._show_cands()
         self._refresh()
         if getattr(self.tab, "sess", None) is not None and os.path.exists(self._model_path()):
-            self.lbl_model.setText("a model from an earlier session is saved for this cell: it is loaded when needed")
+            self.lbl_model.setText("this cell's own network from an earlier session is loaded when needed")
 
     def _refresh(self):
         from ..core.synlearn import torch_available
@@ -250,8 +258,12 @@ class LearnPanel(QtWidgets.QWidget):
         busy = self._job is not None
         for b in (self.btn_em, self.btn_dl):
             b.setEnabled(has and not busy)
-        for b in (self.btn_ref, self.btn_train, self.btn_load_model):
+        for b in (self.btn_ref, self.btn_train, self.btn_networks):
             b.setEnabled(has and tav and not busy)
+        loaded = self.learner is not None and self.learner.net is not None
+        self.ck_finetune.setEnabled(has and tav and not busy and loaded)
+        if not loaded:
+            self.ck_finetune.setChecked(False)
         self.btn_find.setEnabled(has and tav and not busy and (self.learner is not None and self.learner.net is not None
                                                                 or os.path.exists(self._model_path())))
         self.btn_cancel.setEnabled(busy)
@@ -497,17 +509,29 @@ class LearnPanel(QtWidgets.QWidget):
         def go():
             learner = self._ensure_learner()
             epochs = self.sp_epochs.value()
+            finetune = self.ck_finetune.isChecked() and learner.net is not None
+            learner.own_name = None
+            if not finetune and os.path.exists(self._model_path()):
+                try:                                   # a name the person gave this cell's network survives retraining
+                    from ..core.model_library import network_info
+                    i = network_info(self._model_path())
+                    if not i.get("based_on") and not i.get("shared") and i["name"] != f"cell {self.tab.sess.target}":
+                        learner.own_name = i["name"]
+                except Exception:
+                    pass
 
             def job(log, progress, cancelled):
-                m = learner.train(epochs=epochs, log=log, progress=progress, cancelled=cancelled)
+                m = learner.train(epochs=epochs, log=log, progress=progress, cancelled=cancelled, finetune=finetune)
                 os.makedirs(MODEL_DIR, exist_ok=True)
                 learner.save(self._model_path())
                 return m
 
             def done(m):
                 self._job = None
+                self.ck_finetune.setChecked(False)
                 self._model_text()
                 self.sp_thr.setValue(learner.suggested_threshold())
+                self.tab.log(f"network '{learner.name}' saved")
                 self._refresh()
             self._start(job, done)
         self._with_store(go)
@@ -517,29 +541,48 @@ class LearnPanel(QtWidgets.QWidget):
         L = self.learner
         if L is None or L.net is None:
             return
-        txt = f"model trained on {L.n_train[0]} synapses and {L.n_train[1]} non-synapse spots" if L.n_train else "model loaded"
+        name = getattr(L, "name", None) or "network"
+        sh, b = getattr(L, "shared_from", None), getattr(L, "based_on", None)
+        txt = f"network: <b>{name}</b>"
+        if sh:
+            txt += f" (shared, version {sh.get('version')})"
+        elif b:
+            txt += f" (yours, retrained from {b.get('name')}" + (f" v{b['version']}" if b.get("version") else "") + ")"
+        txt += "<br>"
+        txt += f"trained on {L.n_train[0]} synapses and {L.n_train[1]} non-synapse spots" if L.n_train else "loaded"
         if L.metrics:
             txt += "<br>tested on synapses it did not see: " + _describe(L.metrics)
         self.lbl_model.setText(txt)
 
     def load_model(self, path=None):
+        """Load a network file (kept for older callers; the Networks window is the usual way)."""
         if not path:
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load a synapse model", MODEL_DIR, "Model (*.pt)")
-        if not path:
-            return
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load a synapse network", MODEL_DIR, "Network (*.pt)")
+        if path:
+            self.use_network(path)
 
+    def networks(self):
+        from .models_ui import NetworksDialog
+        dlg = NetworksDialog(self)
+        dlg.show()
+        self._networks_dialog = dlg
+
+    def use_network(self, path, finetune=False):
+        """Load any network (own, shared or a file); with finetune, Train then retrains it on this cell."""
         def go():
             try:
                 d = self._ensure_learner().load(path)
             except Exception as e:
-                QtWidgets.QMessageBox.critical(self, "Model", f"Could not load the model:\n{e}")
+                QtWidgets.QMessageBox.critical(self, "Network", f"Could not load the network:\n{e}")
                 return
             if abs(float(d.get("band_um", self.store.band_um)) - self.store.band_um) > 1e-6:
-                self.tab.log(f"note: this model was trained with a {d.get('band_um')} µm band; set the band to match")
+                self.tab.log(f"note: this network was trained with a {d.get('band_um')} µm band; set the band to match")
             self._model_text()
             self.sp_thr.setValue(self.learner.suggested_threshold())
-            self.tab.log(f"synapse model loaded from {path} (trained on cell {d.get('target')})")
             self._refresh()
+            self.ck_finetune.setChecked(bool(finetune))
+            self.tab.log(f"network '{self.learner.name}' loaded" +
+                         (": Train now retrains it on this cell, saved as your own network" if finetune else ""))
         self._with_store(go)
 
     def find(self):

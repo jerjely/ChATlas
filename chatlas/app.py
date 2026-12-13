@@ -108,6 +108,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log(f"{__app_name__} {__version__} — data folder: {os.path.dirname(self.ctx.settings.mesh_cache)}")
         self.log(f"mesh cache: {self.ctx.settings.mesh_cache}")
         self.updater.start()                         # background check for a newer release (silent when offline)
+        from .gui.models_ui import ModelNews
+        self.model_news = ModelNews(self, self.ctx.settings, self.log)
+        self.model_news.start()                      # newly published shared synapse models (silent when offline)
 
     def _header(self):
         w = QtWidgets.QWidget()
