@@ -367,7 +367,10 @@ class SynapseLearner:
         self.metrics = metrics
         # The result is the person's own network, never the published one: it gets a name of its own.
         target = self.sess.target
-        if base is not None:
+        same_cell = (prev_shared is None and getattr(self, "loaded_target", None) == str(target))
+        if base is not None and same_cell:
+            pass                                    # more training of this cell's own network: same name, same origin
+        elif base is not None:
             self.based_on = dict(name=prev_shared.get("name") if prev_shared else prev_name,
                                  version=prev_shared.get("version") if prev_shared else None,
                                  shared=bool(prev_shared))
@@ -376,6 +379,7 @@ class SynapseLearner:
             self.based_on = None
             self.name = own_name or f"cell {target}"
         self.shared_from = None
+        self.loaded_target = str(target)
         self.n_train = (int(P.sum()), int((~P).sum()))
         return metrics
 
@@ -585,6 +589,7 @@ class SynapseLearner:
         from .model_library import network_name
         self.name = network_name(d)
         self.based_on = d.get("based_on")           # the network it was retrained from, if any
+        self.loaded_target = str(d.get("target", ""))   # the cell it was trained on
         return d
 
 

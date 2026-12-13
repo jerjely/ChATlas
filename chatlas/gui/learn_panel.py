@@ -95,6 +95,91 @@ class ReferenceDialog(QtWidgets.QDialog):
         f.addRow(bb)
 
 
+def annotated_sessions(folder):
+    """Saved ChATlas sessions: [dict(path, target, lines, mode, saved, policy, sjs)], most lines first."""
+    out = []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return out
+    for f in names:
+        if not f.endswith(".json"):
+            continue
+        p = os.path.join(folder, f)
+        try:
+            st, sjs = load_session_file(p)
+            lines, _ = state_lines(st)
+        except Exception:
+            continue
+        if not sjs or not sjs.get("target"):
+            continue
+        out.append(dict(path=p, target=str(sjs["target"]), lines=lines, mode=sjs.get("mode", ""),
+                        saved=str(sjs.get("saved", ""))[:10], sjs=sjs,
+                        # version-2 sessions draw every line pre -> post; older ones did not record it
+                        policy="lines" if int(sjs.get("version", 1)) >= 2 else "unknown"))
+    return sorted(out, key=lambda c: -len(c["lines"]))
+
+
+class AnnotatedCellsDialog(QtWidgets.QDialog):
+    def __init__(self, folder, target, have, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Add annotated cells as reference cells")
+        self.resize(620, 460)
+        v = QtWidgets.QVBoxLayout(self)
+        t = QtWidgets.QLabel("Your saved annotation sessions. Ticked cells are added as reference cells, so Train "
+                             "learns from all of them. Each adds its mesh and EM to memory and makes training "
+                             "longer; cells with few lines add little.")
+        t.setWordWrap(True)
+        v.addWidget(t)
+        self.ck_all = QtWidgets.QCheckBox("select all")
+        v.addWidget(self.ck_all)
+        self.lst = QtWidgets.QListWidget()
+        v.addWidget(self.lst, 1)
+        self.cells = annotated_sessions(folder)
+        for c in self.cells:
+            why = ("the target cell" if c["target"] == target else "already added" if c["target"] in have
+                   else "no lines" if not c["lines"] else "")
+            it = QtWidgets.QListWidgetItem(f"{c['target']}   {len(c['lines'])} lines   {c['mode']}   {c['saved']}"
+                                           + (f"   ({why})" if why else "")
+                                           + ("" if c["policy"] == "lines" or why else "   (older session: direction unknown)"))
+            if why:
+                it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEnabled & ~QtCore.Qt.ItemIsUserCheckable)
+            else:
+                it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
+                it.setCheckState(QtCore.Qt.Unchecked)
+            it.setData(QtCore.Qt.UserRole, bool(why))
+            self.lst.addItem(it)
+        self.lbl = QtWidgets.QLabel("")
+        v.addWidget(self.lbl)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        self.btn_ok = bb.button(QtWidgets.QDialogButtonBox.Ok)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        v.addWidget(bb)
+        self.ck_all.toggled.connect(self._all)
+        self.lst.itemChanged.connect(lambda *_: self._count())
+        if not self.cells:
+            self.lbl.setText("No saved sessions found in " + folder)
+        self._count()
+
+    def _usable(self):
+        return [i for i in range(self.lst.count()) if not self.lst.item(i).data(QtCore.Qt.UserRole)]
+
+    def _all(self, on):
+        for i in self._usable():
+            self.lst.item(i).setCheckState(QtCore.Qt.Checked if on else QtCore.Qt.Unchecked)
+
+    def chosen(self):
+        return [self.cells[i] for i in self._usable() if self.lst.item(i).checkState() == QtCore.Qt.Checked]
+
+    def _count(self):
+        c = self.chosen()
+        self.lbl.setText(f"{len(c)} cell(s), {sum(len(x['lines']) for x in c)} lines selected" if c else
+                         self.lbl.text() if not self.cells else "nothing selected")
+        self.btn_ok.setText(f"Add {len(c)} cell(s)" if c else "Add")
+        self.btn_ok.setEnabled(bool(c))
+
+
 class LearnPanel(QtWidgets.QWidget):
     """Lives in the Annotate tab's left column; `tab` is the AnnotateTab (session, Neuroglancer, 3D viewer)."""
 
@@ -152,6 +237,8 @@ class LearnPanel(QtWidgets.QWidget):
         self.btn_ref = QtWidgets.QPushButton("Add a reference cell…")
         self.btn_ref.setToolTip("Another cell with many synapses annotated (a Neuroglancer state or ChATlas session)")
         self.lbl_refs = QtWidgets.QLabel("no reference cells"); self.lbl_refs.setWordWrap(True)
+        self.btn_refs_all = QtWidgets.QPushButton("Add annotated cells…")
+        self.btn_refs_all.setToolTip("Pick any or all of your saved annotation sessions as reference cells at once")
         self.sp_epochs = QtWidgets.QSpinBox(); self.sp_epochs.setRange(4, 200); self.sp_epochs.setValue(40)
         self.sp_epochs.setSuffix(" epochs")
         self.btn_train = QtWidgets.QPushButton("Train"); self.btn_train.setObjectName("primary")
@@ -205,7 +292,7 @@ class LearnPanel(QtWidgets.QWidget):
         self.btn_check_partners = QtWidgets.QPushButton("Check the partner ends on lines already drawn")
         self.btn_check_partners.setToolTip("Tests how often the automatic partner end lands in the right cell, on 40 lines "
                                            "of each reference cell and of this cell (needs the segmentation server)")
-        for w in (self.lbl_torch, self.btn_torch, how, hrow(self.btn_ref), self.lbl_refs,
+        for w in (self.lbl_torch, self.btn_torch, how, hrow(self.btn_ref, self.btn_refs_all), self.lbl_refs,
                   hrow(self.sp_epochs, self.btn_train, self.btn_cancel), self.ck_finetune, self.ck_gpu,
                   hrow(self.btn_networks), self.prog, self.prog_lbl,
                   self.lbl_model, hrow(self.cb_where, self.sp_thr), self.cb_order, self.ck_local, self.btn_find, self.lbl_cand,
@@ -218,6 +305,7 @@ class LearnPanel(QtWidgets.QWidget):
         self.btn_dl.clicked.connect(self.download_all)
         self.btn_torch.clicked.connect(self.install_torch)
         self.btn_ref.clicked.connect(self.add_reference)
+        self.btn_refs_all.clicked.connect(self.add_annotated_cells)
         self.btn_train.clicked.connect(self.train)
         self.btn_cancel.clicked.connect(self.cancel)
         self.btn_networks.clicked.connect(self.networks)
@@ -258,7 +346,7 @@ class LearnPanel(QtWidgets.QWidget):
         busy = self._job is not None
         for b in (self.btn_em, self.btn_dl):
             b.setEnabled(has and not busy)
-        for b in (self.btn_ref, self.btn_train, self.btn_networks):
+        for b in (self.btn_ref, self.btn_refs_all, self.btn_train, self.btn_networks):
             b.setEnabled(has and tav and not busy)
         loaded = self.learner is not None and self.learner.net is not None
         self.ck_finetune.setEnabled(has and tav and not busy and loaded)
@@ -442,8 +530,11 @@ class LearnPanel(QtWidgets.QWidget):
         m = re.search(r"\d{6,}", dlg.cb_cell.currentText())
         if not m:
             return
-        policy, all_checked = dlg.cb_dir.currentData(), dlg.ck_all.isChecked()
-        rid = int(m.group(0))
+        self._load_reference(path, lines, sjs, int(m.group(0)), dlg.cb_dir.currentData(), dlg.ck_all.isChecked())
+
+    def _load_reference(self, path, lines, sjs, rid, policy, all_checked, then=None):
+        """Load one reference cell in the background. With `then` (batch mode) a failure is logged and skipped,
+        and then() is called afterwards either way."""
         dir_known = policy == "lines"
         fixed = policy if policy in ("input", "output") else None
         cave, meshes, s = self.tab.ctx.cave, self.tab.ctx.meshes, self.tab.ctx.settings
@@ -479,8 +570,20 @@ class LearnPanel(QtWidgets.QWidget):
             store = self._make_store(cur, rs, log, slicer=ref_slicer)
             return cur, rs, store
 
+        def job_batch(log, progress, cancelled):
+            try:
+                return job(log, progress, cancelled)
+            except Exception as e:
+                if "cancelled" in str(e).lower():
+                    raise
+                return ("failed", rid, str(e))
+
         def done(out):
             self._job = None
+            if out and out[0] == "failed":
+                self.tab.log(f"reference cell {out[1]} skipped: {out[2]}")
+                then()
+                return
             cur, rs, store = out
             if int(cur) == int(self.tab.sess.target):
                 QtWidgets.QMessageBox.warning(
@@ -499,11 +602,36 @@ class LearnPanel(QtWidgets.QWidget):
                 + (", whole cell checked" if r.assume_checked else "")
                 for r in self.learner.references))
             self._refresh()
+            if then:
+                then()
 
+        run = job_batch if then else job
         if self.store is None:
-            self._with_store(lambda: self._start(job, done))
+            self._with_store(lambda: self._start(run, done))
         else:
-            self._start(job, done)
+            self._start(run, done)
+
+    def add_annotated_cells(self):
+        """Tick any or all of your saved annotation sessions and add them as reference cells in one go."""
+        from ..core.annotate import SESSION_DIR
+        have = {str(r.sess.target) for r in (self.learner.references if self.learner else [])}
+        dlg = AnnotatedCellsDialog(SESSION_DIR, str(self.tab.sess.target), have, self)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        todo = dlg.chosen()
+        if not todo:
+            return
+        self.tab.log(f"adding {len(todo)} annotated cell(s) as reference cells, one after another")
+        n = len(todo)
+
+        def step():
+            if not todo:
+                self.tab.log(f"{n} reference cell(s) processed; press Train")
+                return
+            c = todo.pop(0)
+            self.prog_lbl.setText(f"reference cell {n - len(todo)} of {n}")
+            self._load_reference(c["path"], c["lines"], c["sjs"], int(c["target"]), c["policy"], False, then=step)
+        step()
 
     def train(self):
         def go():
