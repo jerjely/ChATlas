@@ -153,7 +153,8 @@ class NetworksDialog(QtWidgets.QDialog):
         n_sh = sum(r["kind"] == "shared" for r in rows)
         msg = f"{n_sh} shared, {len(rows) - n_sh} of your own"
         if offline:
-            msg += " · could not reach GitHub: shared networks not downloaded yet are not listed"
+            msg += (f" · shared list not available ({ML.LAST_ERROR or 'could not reach GitHub'}): "
+                    "shared networks not downloaded yet are not listed")
         if self._note:
             msg = self._note + " · " + msg
             self._note = ""

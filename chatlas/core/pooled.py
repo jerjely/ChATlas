@@ -42,8 +42,14 @@ def slim_result(R, s, source=None, coverage=None):
         rng = np.random.default_rng(0)
         arbor = tuv[rng.choice(len(tuv), min(len(tuv), 20000), replace=False), :2]
     mtime = os.path.getmtime(source) if source and os.path.exists(source) else None
+    frame = None
+    F = getattr(R, "frame", None)
+    if F is not None and tuv is not None and len(tuv):
+        # the retinal frame, so the volume's edge can later be placed exactly in this cell's plane
+        frame = dict(R=np.asarray(F.R, float), origin=np.asarray(F.origin, float), offset=np.asarray(F.offset, float),
+                     w=float(np.median(tuv[:, 2])))
     return dict(target=int(R.target), label=label, ann=R.ann[ann_cols].copy(), partners=R.partners[par_cols].copy(),
-                soma_uv=soma_uv, arbor_uv=arbor, source=source, source_mtime=mtime, coverage=coverage or {},
+                soma_uv=soma_uv, arbor_uv=arbor, frame=frame, source=source, source_mtime=mtime, coverage=coverage or {},
                 analysed=time.strftime("%Y-%m-%d %H:%M"))
 
 

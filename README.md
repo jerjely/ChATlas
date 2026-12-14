@@ -65,7 +65,12 @@ For a cell annotated with **line annotations** in Neuroglancer (one end on the t
 
 Clicking a table row copies the root ID and centres the view on that partner.
 
-Analyses are kept: loading a session whose lines were analysed before shows the results at once (**Analyse again** redoes it with the current cell-type tables). When you analyse again after adding lines, only the new line ends are looked up in the segmentation (current root IDs are still asked fresh, so proofreading is taken into account), and the ChAT surfaces are reused when the same starburst cells are involved. Caches: `~/ChATlas/partner_cache/`.
+Analyses are kept: loading a session whose lines were analysed before shows the results at once (**Analyse again** redoes it with the current cell-type tables). When you analyse again after adding lines, most of the work is reused:
+- only the new line ends are looked up in the segmentation (current root IDs are still asked fresh, so proofreading is taken into account);
+- the ChAT surfaces fitted for that target cell are reused as long as the new lines lie in the same area (within 30 µm of earlier lines), so no starburst meshes are downloaded;
+- every cell's stratification measurement is kept by its root ID: a partner or reference bipolar measured once is never downloaded or measured again (a proofread cell gets a new root ID and is measured afresh), and the target's arbor is kept too. Only new partners need their meshes.
+
+Caches: `~/ChATlas/partner_cache/`.
 
 ## Compare cells
 
@@ -78,6 +83,7 @@ Several annotated cells together: do they share one partner pattern, or are ther
 - **Partner types** – tick the types to analyse (All / None / BC / AC / RGC buttons), coloured as everywhere else in ChATlas. Profiles and the subtype test then use shares *within* the ticked types (tick RGC: do the cells differ in which RGCs they contact?); the field statistics compare each ticked type with all other partners.
 - In the plots, hovering over a point shows the partner, which annotated cell it belongs to and its synapses; each annotated cell has its own marker, and clicking a cell in the legend hides or shows it.
 - **Where on the dendritic field** – per ticked partner type over all cells: distance from the soma as a fraction of each cell's field radius, a polar view of all partners around a common soma, and one polar panel per type. Tests for centre vs periphery, one preferred side and one preferred axis (orientation), with type labels shuffled among all partners within each cell (Bonferroni over the ticked types). Angles as in the volume: 0° = +x, 90° = +y, as in Neuroglancer's xy view.
+- **Cells cut by the volume edge** – the *volume edge* column shows whether a cell's arbor runs into the edge of the EM volume and about how much of its dendritic field lies outside (measured with the field radius from the side that is not cut; hover for details). A cut-off side has no partners at all, which would look like an asymmetry, so the dendritic-field analysis can leave such cells out: tick *leave out cells cut by the volume edge, more than … % outside* (default 10 %). The result text names the cells left out and those kept. Cells analysed before 1.13 get an approximate edge (marked ≈, the retina taken as lying flat in x/y) until **Analyse ticked again**. Shared partners keep all cells, as overlap and chance are measured on the visible part of each field.
 - The list shows how much of each cell was checked; **Export tables** writes every table.
 
 ## Cell types
@@ -147,7 +153,7 @@ Every tab has an **Open in Neuroglancer** button. It builds a Neuroglancer state
 
 ## Updating
 
-ChATlas checks GitHub for a newer release in the background when it starts (it says nothing when offline). The version is shown top-right; when a newer one exists it reads **v1.12.2 · ⬆ 1.13.0 available**, and a click checks again at any time.
+ChATlas checks GitHub for a newer release in the background when it starts (it says nothing when offline). The version is shown top-right; when a newer one exists it reads **v1.13.0 · ⬆ 1.14.0 available**, and a click checks again at any time.
 
 - **Update now** downloads the installer for your computer and installs it over this version after ChATlas has closed: on Windows silently, and ChATlas starts again by itself; on a Mac the Installer opens — click through it, then open ChATlas again.
 - Copies run from the source code download the tagged source, keep the old package as `chatlas.previous`, and restart. A git checkout is never overwritten: pull the new version with GitHub Desktop.
@@ -161,7 +167,7 @@ ChATlas checks GitHub for a newer release in the background when it starts (it s
 Installers are built automatically by GitHub Actions (`.github/workflows/build-installers.yml`) from one conda-forge environment (package list in `installer/construct.yaml`): macOS `.pkg` files with conda **constructor**; the Windows `.exe` with **conda-pack** + **Inno Setup** (`installer/chatlas.iss`), which upgrades in place. The Windows build is test-installed twice (fresh install, then an upgrade over it) before it is published.
 
 1. Set the new version in `chatlas/__init__.py` and `pyproject.toml`.
-2. Commit, then tag and push: `git tag v1.12.2 && git push origin v1.12.2` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
+2. Commit, then tag and push: `git tag v1.13.0 && git push origin v1.13.0` (in GitHub Desktop: *History → right-click the commit → Create Tag…*, then *Push*).
 3. About 20–30 minutes later the release appears under **Releases** with the three installers attached.
 
 The workflow can also be started by hand from the **Actions** tab (installers are then kept as workflow artifacts for one day).

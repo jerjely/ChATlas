@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from qtpy import QtCore, QtGui, QtWidgets
 
-from ..core import pooled
+from ..core import pooled, volume
 from .common import CLASS_GROUPS, PlotDialog, class_group, hrow, make_table, run_in_thread, type_colors
 from .pooled_plots import (cell_colors, depth_cells_figure, polar_types_figure, profiles_figure, radial_pooled_figure,
                            shared_figure, short, subtypes_figure)
@@ -25,6 +25,7 @@ class CompareTab(QtWidgets.QWidget):
         super().__init__(parent)
         self.ctx, self.log = ctx, log
         self.cells = []
+        self.bounds, self.edges, self._bounds_loading = None, {}, False
         self.last = {}
         self._settings = QtCore.QSettings("ChATlas", "ChATlas")
         self._build()
@@ -42,8 +43,9 @@ class CompareTab(QtWidgets.QWidget):
 
         g1 = QtWidgets.QGroupBox("1 · Cells")
         v1 = QtWidgets.QVBoxLayout(g1)
-        self.tbl = QtWidgets.QTableWidget(0, 8)
-        self.tbl.setHorizontalHeaderLabels(["use", "name (editable)", "cell", "type", "outputs", "inputs", "checked out / in", "analysed"])
+        self.tbl = QtWidgets.QTableWidget(0, 9)
+        self.tbl.setHorizontalHeaderLabels(["use", "name (editable)", "cell", "type", "outputs", "inputs", "checked out / in",
+                                            "volume edge", "analysed"])
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.horizontalHeader().setStretchLastSection(True)
         self.tbl.setMinimumHeight(200)
@@ -122,7 +124,17 @@ class CompareTab(QtWidgets.QWidget):
         self.btn_shared.setToolTip("How many partner cells are contacted by more than one of the ticked cells, per pair and per type,\n"
                                    "compared with chance in the overlap of their dendritic fields")
         self.btn_export = QtWidgets.QPushButton("Export tables…")
-        for w in (self.btn_prof, self.btn_sub, self.btn_shared, self.btn_depth, self.btn_rad, self.btn_export):
+        self.ck_edge = QtWidgets.QCheckBox("leave out cells cut by the volume edge, more than")
+        self.ck_edge.setToolTip("Part of the field outside the EM volume looks like 'no partners on that side'.\n"
+                                "Used by the dendritic-field analysis (distance / polar / orientation). Shared partners measure\n"
+                                "overlap and chance on the visible part of each field, so they keep all cells.")
+        self.sp_edge = QtWidgets.QSpinBox(); self.sp_edge.setRange(0, 90); self.sp_edge.setValue(10); self.sp_edge.setSuffix(" % outside")
+        self.ck_edge.setChecked(self._settings.value("compare/edge_on", "true") == "true")
+        self.sp_edge.setValue(int(self._settings.value("compare/edge_pct", 10)))
+        self.ck_edge.toggled.connect(lambda on: self._settings.setValue("compare/edge_on", "true" if on else "false"))
+        self.sp_edge.valueChanged.connect(lambda v: self._settings.setValue("compare/edge_pct", int(v)))
+        for w in (self.btn_prof, self.btn_sub, self.btn_shared, self.btn_depth, self.btn_rad,
+                  hrow(self.ck_edge, self.sp_edge, None), self.btn_export):
             v3.addWidget(w)
         L.addWidget(g3)
         L.addStretch(1)
@@ -174,8 +186,57 @@ class CompareTab(QtWidgets.QWidget):
         except Exception:
             return set()
 
+    def _edge_tip(self, e):
+        if self.bounds is None:
+            return "The volume's edges load once ChATlas is connected to CAVE"
+        if e is None:
+            return "No soma position or arbor for this cell"
+        t = (f"{e['touching']} arbor points within {volume.NEAR_UM:g} µm of the volume's edge; about {e['outside']:.0%} of the "
+             f"dendritic field (radius {e['field_radius']:.0f} µm, measured on the side that is not cut) lies outside the volume.")
+        if not e["soma_inside"]:
+            t += " The soma itself is outside or at the edge."
+        if e["approx"]:
+            t += "\nApproximate (taken as lying flat in x/y): 'Analyse ticked again' places the edge exactly."
+        return t
+
+    def _compute_edges(self):
+        self.edges = {}
+        if self.bounds is None:
+            return
+        for d in self.cells:
+            try:
+                self.edges[int(d["target"])] = volume.edge_info(d, self.bounds)
+            except Exception as e:
+                self.log(f"volume edge for {d['target']}: {e}")
+
+    def _load_bounds(self):
+        """The volume's box: from the cache at once, else read in the background once connected."""
+        if self.bounds is not None or self._bounds_loading:
+            return
+        cave = getattr(self.ctx, "cave", None)
+        try:
+            src = cave.client.info.segmentation_source().replace("middleauth+", "")
+            self.bounds = volume.cached_bounds(src)
+        except Exception:
+            return                                        # not connected yet: the next reload tries again
+        if self.bounds is not None:
+            return
+        self._bounds_loading = True
+
+        def done(b):
+            self._bounds_loading = False
+            self.bounds = b
+            self.reload()
+
+        def fail(msg):
+            self._bounds_loading = False
+            self.log("could not read the EM volume's edges: " + msg.splitlines()[0])
+        run_in_thread(self, lambda log, progress, cancelled: volume.fetch_bounds(cave, log=log), done, fail, None, self.log)
+
     def reload(self):
         self.cells = pooled.load_results()
+        self._load_bounds()
+        self._compute_edges()
         names, ticked = self._names(), self._ticked_saved()
         self.tbl.blockSignals(True)
         self.tbl.setRowCount(len(self.cells))
@@ -188,13 +249,19 @@ class CompareTab(QtWidgets.QWidget):
             use = QtWidgets.QTableWidgetItem()
             use.setFlags(QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled)
             use.setCheckState(QtCore.Qt.Checked if (str(d["target"]) in ticked or not ticked) else QtCore.Qt.Unchecked)
+            e = self.edges.get(int(d["target"]))
             vals = [names.get(str(d["target"]), ""), str(d["target"]), d.get("label", ""), str(n_out), str(n_in),
-                    f"{fmt('output')} / {fmt('input')}", d.get("analysed", "") + ("  · changed since" if pooled.is_stale(d) else "")]
+                    f"{fmt('output')} / {fmt('input')}", volume.describe(e) if self.bounds is not None else "…",
+                    d.get("analysed", "") + ("  · changed since" if pooled.is_stale(d) else "")]
             self.tbl.setItem(i, 0, use)
             for j, v in enumerate(vals, start=1):
                 it = QtWidgets.QTableWidgetItem(v)
                 if j != 1:
                     it.setFlags(it.flags() & ~QtCore.Qt.ItemIsEditable)
+                if j == 7:
+                    it.setToolTip(self._edge_tip(e))
+                    if e is not None and e["cut"]:
+                        it.setForeground(QtGui.QColor("#d08a2a"))
                 self.tbl.setItem(i, j, it)
         self.tbl.blockSignals(False)
         self.tbl.resizeColumnsToContents()
@@ -527,11 +594,42 @@ class CompareTab(QtWidgets.QWidget):
         self.last["depth"] = D
         self.model.set(D.round(3).reset_index())
 
+    def _edge_filter(self, cells, P):
+        """Cells cut by the volume's edge left out (when ticked); returns cells, P and an HTML note."""
+        if self.bounds is None:
+            return cells, P, ("<p style='color:#b36b00'>The EM volume's edges are not loaded yet (connect to CAVE), so cells "
+                              "cut by the edge could not be checked.</p>" if self.ck_edge.isChecked() else "")
+        cut = [d for d in cells if (self.edges.get(int(d["target"])) or {}).get("cut")]
+        lim = self.sp_edge.value() / 100
+        names = self._display_names()
+        if not self.ck_edge.isChecked():
+            if not cut:
+                return cells, P, ""
+            return cells, P, ("<p style='color:#b36b00'>Cut by the volume's edge (included): " + ", ".join(
+                f"{names[d['target']]} ~{self.edges[int(d['target'])]['outside']:.0%} outside" for d in cut) +
+                ". Their missing side has no partners at all.</p>")
+        drop = [d for d in cut if self.edges[int(d["target"])]["outside"] > lim]
+        keep_cut = [d for d in cut if d not in drop]
+        cells = [d for d in cells if d not in drop]
+        P = P[P.cell.isin([d["target"] for d in cells])]
+        note = ""
+        if drop:
+            note += ("<p style='color:#b36b00'>Left out, more than " + f"{lim:.0%}" + " of the field outside the volume: " +
+                     ", ".join(f"{names[d['target']]} (~{self.edges[int(d['target'])]['outside']:.0%})" for d in drop) + ".</p>")
+        if keep_cut:
+            note += ("<p>Touching the edge but kept (less outside): " + ", ".join(
+                f"{names[d['target']]} (~{self.edges[int(d['target'])]['outside']:.0%})" for d in keep_cut) + ".</p>")
+        return cells, P, note
+
     def show_radial(self):
         prep = self._prepare(min_cells=1, selected=False)
         if prep is None:
             return
         cells, P, rare, unit = prep
+        cells, P, edge_note = self._edge_filter(cells, P)
+        if not cells:
+            QtWidgets.QMessageBox.information(self, "Dendritic field", "All ticked cells are cut by the volume's edge.")
+            return
         chosen = self._chosen_types() - {pooled.RARE}
         if not chosen:
             QtWidgets.QMessageBox.information(self, "Dendritic field", "Tick some partner types first.")
@@ -559,6 +657,7 @@ class CompareTab(QtWidgets.QWidget):
             if r.verdict not in ("too few",)) + "</p>"
             + (f"<p>Too few partners to test (left out of the plots): {', '.join(few)}.</p>" if few else "")
             + (f"<p>No soma position for {', '.join(map(str, missing))} (left out).</p>" if missing else "")
+            + edge_note
             + "<p><small>Distance from the soma divided by each cell's field radius (95 % of its arbor), so cells of "
               "different size can be pooled. Type labels are shuffled among <i>all</i> partners of each cell, so a type is "
               "compared with the other partners, which also takes care of the arbor's own shape. Bonferroni over the ticked "

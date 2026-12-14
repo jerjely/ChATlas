@@ -274,8 +274,18 @@ def qc_flags(df, s, max_diam_um="default", min_covered=None):
 
 
 def fit_frame_from_sacs(labels, query_xy_vox, meshes, s, log=None, progress=None, cancelled=lambda: False,
-                        k_per_point=None, max_per_layer=None):
-    """Pick SACs near the query points, download, sample and fit the ChAT frame."""
+                        k_per_point=None, max_per_layer=None, target=None, query_um=None):
+    """Pick SACs near the query points, download, sample and fit the ChAT frame. With target and query_um,
+    the frame used for this cell before is reused while the new lines lie where the old ones did."""
+    from . import partner_cache
+    if target is not None and query_um is not None and len(query_um):
+        frame = partner_cache.frame_for_target(target, query_um, log=log)
+        if frame is not None:
+            return frame
+        frame = fit_frame_from_sacs(labels, query_xy_vox, meshes, s, log=log, progress=progress, cancelled=cancelled,
+                                    k_per_point=k_per_point, max_per_layer=max_per_layer)
+        partner_cache.remember_target_frame(target, query_um, frame)
+        return frame
     k = k_per_point or s.sacs_per_point
     mx = max_per_layer or s.max_sacs_per_layer
     on = nearest_sacs(labels, "ON SAC", query_xy_vox, k, mx)

@@ -57,17 +57,41 @@ def _json(url, token=None, data=None, method=None, timeout=20):
 
 
 # ------------------------------------------------------------------ reading the library (everyone)
-def fetch_index(timeout=8):
-    """The published index (dict with a 'models' list), or None when it cannot be reached."""
-    try:
-        with _request(DOWNLOAD.format(name=INDEX), headers={"Accept": "application/octet-stream"}, timeout=timeout) as r:
-            d = json.loads(r.read().decode("utf-8"))
-    except Exception:
-        return None
-    if not isinstance(d, dict) or not isinstance(d.get("models"), list):
-        return None
-    d["models"] = [m for m in d["models"] if isinstance(m, dict) and m.get("id") and m.get("file")]
-    return d
+LAST_ERROR = ""
+
+
+def _why(e):
+    import socket
+    import urllib.error
+    if isinstance(e, urllib.error.HTTPError):
+        return "not found on GitHub yet" if e.code == 404 else f"GitHub answered {e.code}"
+    if isinstance(e, (socket.timeout, TimeoutError)) or "timed out" in str(e):
+        return "GitHub did not answer in time"
+    if isinstance(e, urllib.error.URLError):
+        return f"no connection ({getattr(e, 'reason', e)})"
+    if isinstance(e, ValueError):
+        return "the list on GitHub could not be read"
+    return str(e)
+
+
+def fetch_index(timeout=15, retries=1, wait=2.0):
+    """The published index (dict with a 'models' list), or None when it cannot be reached (LAST_ERROR says why).
+    Tries once more after a short pause: a list published seconds ago can be briefly 'not found'."""
+    global LAST_ERROR
+    for attempt in range(retries + 1):
+        try:
+            with _request(DOWNLOAD.format(name=INDEX), headers={"Accept": "application/octet-stream"}, timeout=timeout) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            if not isinstance(d, dict) or not isinstance(d.get("models"), list):
+                raise ValueError("unexpected index")
+            d["models"] = [m for m in d["models"] if isinstance(m, dict) and m.get("id") and m.get("file")]
+            LAST_ERROR = ""
+            return d
+        except Exception as e:
+            LAST_ERROR = _why(e)
+            if attempt < retries:
+                time.sleep(wait)
+    return None
 
 
 def local_index():

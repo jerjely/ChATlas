@@ -102,7 +102,8 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
 
     # 3. ChAT frame from SACs around the annotations
     query_xy = ann[["sx", "sy"]].to_numpy(float)
-    frame = fit_frame_from_sacs(lab, query_xy, meshes, s, log=log, progress=progress, cancelled=cancelled)
+    frame = fit_frame_from_sacs(lab, query_xy, meshes, s, log=log, progress=progress, cancelled=cancelled,
+                                target=target, query_um=syn_nm / 1000)
     R.frame = frame
     syn_uvw = frame.to_uvw(syn_nm / 1000)
     ann["syn_depth"], ann["syn_covered"] = frame.depth(syn_uvw)
@@ -119,16 +120,29 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
     refs = bc_lab[bc_lab.dist_um <= s.ref_radius_um].sort_values("dist_um").groupby("label").head(s.ref_per_type)
     refs = refs[~refs.root_id.isin(partners.root_id)]
     log(f"bipolar-like partners: {len(bc_partners)} | reference bipolars: {len(refs)}")
-    ids = [target] + list(bc_partners.root_id) + list(refs.root_id)
-    avail = meshes.ensure(ids, progress=progress, log=log, cancelled=cancelled)
+    # cells measured before (same root ID, same frame and settings) need no mesh at all
+    from .partner_cache import FeatureStore
+    store = FeatureStore(frame, s)
+    n_key = f"{s.samples_per_um2_cell}"
+    t_uvw = store.target_uvw(target, n_key)
+    ids = ([] if t_uvw is not None else [target]) + \
+          [r for r in list(bc_partners.root_id) + list(refs.root_id) if not store.has(r)]
+    known = len(bc_partners) + len(refs) - (len(ids) - (t_uvw is None))
+    log(f"stratification: {known} cell(s) measured before, {len(ids)} mesh(es) needed"
+        + ("" if t_uvw is None else " (target's arbor from the cache)"))
+    avail = meshes.ensure(ids, progress=progress, log=log, cancelled=cancelled) if ids else set()
 
     def measure(df):
         rows = []
         for k, r in enumerate(df.root_id):
             if cancelled():
                 break
-            if r in avail:
-                rows.append({"root_id": r, **features(frame.to_uvw(meshes.sample(r, s.samples_per_um2_cell)), frame, s)})
+            if store.has(r):
+                rows.append({"root_id": r, **store.get(r)})
+            elif r in avail:
+                f = features(frame.to_uvw(meshes.sample(r, s.samples_per_um2_cell)), frame, s)
+                store.put(r, f)
+                rows.append({"root_id": r, **f})
             if progress:
                 progress(k + 1, len(df), "measuring stratification")
         out = pd.DataFrame(rows)
@@ -138,8 +152,12 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
 
     pf = bc_partners.merge(measure(bc_partners), on="root_id", how="inner") if len(bc_partners) else pd.DataFrame()
     rf = refs.merge(measure(refs), on="root_id", how="inner") if len(refs) else pd.DataFrame()
-    R.target_uvw = frame.to_uvw(meshes.sample(target, s.samples_per_um2_cell)) if target in avail else np.empty((0, 3))
-    R.target_features = features(R.target_uvw, frame, s) if target in avail else None
+    if t_uvw is None and target in avail:
+        t_uvw = frame.to_uvw(meshes.sample(target, s.samples_per_um2_cell))
+        store.put_target_uvw(target, n_key, t_uvw)
+    store.save()
+    R.target_uvw = t_uvw if t_uvw is not None else np.empty((0, 3))
+    R.target_features = features(R.target_uvw, frame, s) if len(R.target_uvw) else None
 
     # 5. classifier on labelled bipolars
     _, _, PROFILE_COLS = profile_bins(s)
