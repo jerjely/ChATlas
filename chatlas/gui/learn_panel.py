@@ -282,6 +282,11 @@ class LearnPanel(QtWidgets.QWidget):
         self.btn_here.setToolTip("Shows each candidate's EM with the target's outline and the proposed line in ChATlas; "
                                  "Y accept, N reject, J next, K back, ↑/↓ sections")
         self.btn_here.clicked.connect(self.review_here)
+        self.btn_check_lines = QtWidgets.QPushButton("Check my lines one by one…")
+        self.btn_check_lines.setToolTip("Steps through the lines you drew, in the same view as the synapse review: "
+                                        "Y correct, N wrong (removes it), click to move an end. Checked lines are marked "
+                                        "'✓ checked' and skipped next time.")
+        self.btn_check_lines.clicked.connect(self.check_lines)
         self.btn_back = QtWidgets.QPushButton("◀ K")
         self.btn_acc = QtWidgets.QPushButton("Accept (Y)")
         self.btn_rej = QtWidgets.QPushButton("Reject (N)")
@@ -296,7 +301,7 @@ class LearnPanel(QtWidgets.QWidget):
                   hrow(self.sp_epochs, self.btn_train, self.btn_cancel), self.ck_finetune, self.ck_gpu,
                   hrow(self.btn_networks), self.prog, self.prog_lbl,
                   self.lbl_model, hrow(self.cb_where, self.sp_thr), self.cb_order, self.ck_local, self.btn_find, self.lbl_cand,
-                  self.btn_here, hrow(self.btn_back, self.btn_acc, self.btn_rej, self.btn_skip), self.btn_partner, self.ck_stay,
+                  self.btn_here, self.btn_check_lines, hrow(self.btn_back, self.btn_acc, self.btn_rej, self.btn_skip), self.btn_partner, self.ck_stay,
                   self.btn_check_partners):
             v6.addWidget(w)
         L.addWidget(g6)
@@ -357,7 +362,8 @@ class LearnPanel(QtWidgets.QWidget):
         self.btn_cancel.setEnabled(busy)
         self.btn_partner.setEnabled(len((getattr(self, "_last_line", None) or {}).get("options") or []) > 1)
         self.btn_check_partners.setEnabled(has and not busy and self.learner is not None)
-        self.btn_here.setEnabled(bool(self.cands) and self.store is not None)
+        self.btn_here.setEnabled(bool(self.cands) and self.store is not None and getattr(self, "mode", None) != "check")
+        self.btn_check_lines.setEnabled(has and not busy and bool(getattr(self.tab.sess, "synapses", None)))
         rev = bool(self.cands) and self.tab.ngl is not None
         for b in (self.btn_acc, self.btn_rej, self.btn_skip, self.btn_back):
             b.setEnabled(rev)
@@ -763,9 +769,102 @@ class LearnPanel(QtWidgets.QWidget):
         self._dialog.resize(760, 900)
         self._dialog.show()
 
+    # ------------------------------------------------------------------ checking the person's own lines
+    CHECKED = "✓ checked"
+
+    def check_lines(self):
+        S = self.tab.sess
+        if S is None or not S.synapses:
+            return
+        notes = self.tab.line_notes()
+        todo = [x for x in S.synapses if self.CHECKED not in notes.get(x["id"], "")]
+        if not todo:
+            if QtWidgets.QMessageBox.question(
+                    self, "Check my lines", f"All {len(S.synapses)} lines are checked already. Go through them all again?") \
+                    != QtWidgets.QMessageBox.Yes:
+                return
+            todo = list(S.synapses)
+        items = []
+        for x in todo:
+            a, b = np.asarray(x["a_vox"], float), np.asarray(x["b_vox"], float)
+            sure = x["direction"] in ("input", "output")
+            items.append(dict(check=True, aid=x["id"], kind=x["direction"] if sure else "input", unsure=not sure,
+                              pos_um=np.asarray(x["site_um"], float), a_vox=a.copy(), b_vox=b.copy(), orig=(a, b),
+                              manual=True, prob=float("nan")))
+
+        def go():
+            d = getattr(self, "_dialog", None)
+            if d is not None and d.isVisible():
+                d.close()
+            self._finder = (self.cands, self.idx)           # the synapse finder's list comes back afterwards
+            self.mode, self.cands, self.idx = "check", items, 0
+            self._n_checked, self._n_moved, self._removed, self._n_total = 0, 0, [], len(items)
+            self.tab.log(f"checking {len(items)} line(s)" + (f" ({len(S.synapses) - len(items)} checked before)"
+                                                            if len(items) < len(S.synapses) else ""))
+            from .review_dialog import ReviewDialog
+            self._dialog = ReviewDialog(self)
+            self._dialog.resize(760, 900)
+            self._dialog.show()
+            self._refresh()
+        self._with_store(go)
+
+    def check_summary(self):
+        return (f"correct {self._n_checked}" + (f" ({self._n_moved} moved)" if self._n_moved else "")
+                + f" · removed {len(self._removed)}")
+
+    def _check_act(self, action):
+        if action == "undo":
+            if not self._removed:
+                return
+            c, (a, b, _desc) = self._removed.pop()
+            self.tab.add_line(c["aid"], a, b)
+            self.cands.insert(min(self.idx, len(self.cands)), c)
+            self._last_partner = f"line {c['aid']} restored"
+            return
+        if not self.cands:
+            return
+        self.idx = int(np.clip(self.idx, 0, len(self.cands) - 1))
+        c = self.cands[self.idx]
+        if action == "accept":
+            a, b = np.asarray(c["a_vox"], float), np.asarray(c["b_vox"], float)
+            if c.get("site_vox") is not None:                # synapse end moved by hand on the target
+                if c["kind"] == "output":
+                    a = np.asarray(c["site_vox"], float)
+                else:
+                    b = np.asarray(c["site_vox"], float)
+            moved = not (np.allclose(a, c["orig"][0], atol=0.5) and np.allclose(b, c["orig"][1], atol=0.5))
+            if moved:
+                self.tab.replace_line(c["aid"], a, b)
+                self._n_moved += 1
+            self.tab.set_line_note(c["aid"], self.CHECKED)
+            self._n_checked += 1
+            del self.cands[self.idx]
+            self._last_partner = f"line {c['aid']}: correct" + (" (ends moved and saved)" if moved else "")
+        elif action == "reject":
+            r = self.tab.remove_line(c["aid"])
+            if r is not None:
+                self._removed.append((c, r))
+                del self.cands[self.idx]
+                self._last_partner = f"line {c['aid']} removed · U undoes"
+        elif action == "skip":
+            self.idx = (self.idx + 1) % len(self.cands)
+        elif action == "back":
+            self.idx = (self.idx - 1) % len(self.cands)
+        if not self.cands:
+            self.tab.log("all lines checked: " + self.check_summary())
+
+    def end_check(self):
+        if getattr(self, "mode", None) != "check":
+            return
+        self.tab.log(f"line check: {self.check_summary()}"
+                     + (f", {len(self.cands)} not looked at yet" if self.cands else ""))
+        self.mode = None
+        self.cands, self.idx = getattr(self, "_finder", ([], 0))
+        self._refresh()
+
     def _show_cands(self):
         v = getattr(self.tab, "viewer", None)          # (not built yet while the tab is being set up)
-        if v is None:
+        if v is None or getattr(self, "mode", None) == "check":
             return
         v.remove_group("cand")
         if not self.cands:
@@ -814,6 +913,8 @@ class LearnPanel(QtWidgets.QWidget):
         self.tab.refresh_progress()
 
     def review(self, action, from_dialog=False):
+        if getattr(self, "mode", None) == "check":
+            return self._check_act(action)
         if action == "partner":
             self._next_partner()
             return

@@ -148,6 +148,29 @@ class LiveNeuroglancer:
                     return True
         return False
 
+    def remove_line(self, aid):
+        """Delete one synapse line; returns (pointA, pointB, description) or None."""
+        with self.viewer.txn() as s:
+            ann = s.layers[SYN_LAYER].annotations
+            for k, x in enumerate(ann):
+                if str(x.id) == str(aid):
+                    out = (np.asarray(x.point_a, float), np.asarray(x.point_b, float), x.description)
+                    del ann[k]
+                    return out
+        return None
+
+    def set_line_note(self, aid, text):
+        """The line's description (shown in Neuroglancer's annotation list, saved with the session)."""
+        ng = self.ng
+        with self.viewer.txn() as s:
+            ann = s.layers[SYN_LAYER].annotations
+            for k, x in enumerate(ann):
+                if str(x.id) == str(aid):
+                    ann[k] = ng.LineAnnotation(id=str(aid), point_a=list(x.point_a), point_b=list(x.point_b),
+                                               description=text or None)
+                    return True
+        return False
+
     def set_layer_visible(self, name, visible):
         with self.viewer.txn() as s:
             if name in s.layers:

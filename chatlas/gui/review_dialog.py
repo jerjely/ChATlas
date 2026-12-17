@@ -16,7 +16,8 @@ class ReviewDialog(QtWidgets.QDialog):
     def __init__(self, panel):
         super().__init__(panel)
         self.panel = panel
-        self.setWindowTitle("Review proposed synapses")
+        self.check = getattr(panel, "mode", None) == "check"      # checking the person's own lines
+        self.setWindowTitle("Check your lines" if self.check else "Review proposed synapses")
         self.setWindowFlag(QtCore.Qt.WindowStaysOnTopHint, False)
         self._cache = {}                   # candidate key -> (em zyx, mask zyx, lo)
         self._lock = threading.Lock()
@@ -36,13 +37,24 @@ class ReviewDialog(QtWidgets.QDialog):
         self.b_rej = QtWidgets.QPushButton("N reject")
         self.b_next = QtWidgets.QPushButton("J next ▶")
         self.b_ngl = QtWidgets.QPushButton("open here in Neuroglancer")
-        for b in (self.b_back, self.b_acc, self.b_rej, self.b_next, self.b_ngl):
+        self.b_undo = QtWidgets.QPushButton("U undo remove")
+        self.b_undo.setVisible(self.check)
+        if self.check:
+            self.b_acc.setText("Y correct")
+            self.b_rej.setText("N wrong · remove")
+        for b in (self.b_back, self.b_acc, self.b_rej, self.b_next, self.b_undo, self.b_ngl):
             b.setFocusPolicy(QtCore.Qt.NoFocus)
             row.addWidget(b)
         help_ = QtWidgets.QLabel("<small>Y accept · N reject (only when there is no synapse) · J next · K back · "
                                  "<b>click the partner cell</b> to move the line's end there · <b>Ctrl/⌘-click or right-click</b> to move the synapse end on the target · P: next likely partner · "
                                  "&lt; &gt; (or ↑/↓, the wheel): sections · green: the target's outline · magenta: the partner cell · yellow: the proposed line "
                                  "(dot = presynaptic end)</small>")
+        if self.check:
+            help_.setText("<small>Y correct (moved ends are saved) · N wrong: removes the line (U undoes) · J next · K back · "
+                          "<b>click the partner cell</b> to move the partner end there · <b>Ctrl/⌘-click or right-click</b> to move "
+                          "the synapse end on the target · P: next cell touching the target here · &lt; &gt; (or ↑/↓, the wheel): "
+                          "sections · green: the target's outline · magenta: the partner cell · yellow: your line "
+                          "(dot = presynaptic end) · checked lines are marked '✓ checked' and skipped next time</small>")
         help_.setWordWrap(True)
         self.img.installEventFilter(self)
         self.img.setCursor(QtCore.Qt.CrossCursor)
@@ -55,6 +67,7 @@ class ReviewDialog(QtWidgets.QDialog):
         self.b_acc.clicked.connect(lambda: self._act("accept"))
         self.b_rej.clicked.connect(lambda: self._act("reject"))
         self.b_next.clicked.connect(lambda: self._act("skip"))
+        self.b_undo.clicked.connect(lambda: self._act("undo"))
         self.b_ngl.clicked.connect(self._to_ngl)
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self._tick)
@@ -128,7 +141,8 @@ class ReviewDialog(QtWidgets.QDialog):
     def show_current(self, reset_z=True):
         P = self.panel
         if not P.cands:
-            self.lbl_top.setText("no candidates left — train again to learn from your answers, or find synapses again")
+            self.lbl_top.setText(("all lines checked — " + P.check_summary()) if self.check else
+                                 "no candidates left — train again to learn from your answers, or find synapses again")
             self.img.clear()
             return
         P.idx = int(np.clip(P.idx, 0, len(P.cands) - 1))
@@ -136,8 +150,13 @@ class ReviewDialog(QtWidgets.QDialog):
         if reset_z:
             self.dz = 0
         col = "#ff3b6b" if c["kind"] == "input" else "#3aa0ff"
-        self.lbl_top.setText(f"candidate <b>{P.idx + 1}</b> of {len(P.cands)} · certainty {c['prob']:.2f} · "
-                             f"<span style='color:{col}'>{c['kind']}</span> · accepted so far: {P._n_accepted}")
+        if self.check:
+            self.lbl_top.setText(f"line <b>{P.idx + 1}</b> of {len(P.cands)} left · <span style='color:{col}'>{c['kind']}</span>"
+                                 + (" <b>(direction unclear: both ends at the membrane)</b>" if c.get("unsure") else "")
+                                 + f" · {P.check_summary()}")
+        else:
+            self.lbl_top.setText(f"candidate <b>{P.idx + 1}</b> of {len(P.cands)} · certainty {c['prob']:.2f} · "
+                                 f"<span style='color:{col}'>{c['kind']}</span> · accepted so far: {P._n_accepted}")
         self._shown_key = self._key(c)
         self._prefetch()
         self._draw()
@@ -211,7 +230,7 @@ class ReviewDialog(QtWidgets.QDialog):
         qp.end()
         self.img.setPixmap(pix)
         self._zi = zi
-        self.lbl_z.setText(f"section {int(lo[2] + zi)} ({self.dz:+d} from the candidate) · bar 500 nm"
+        self.lbl_z.setText(f"section {int(lo[2] + zi)} ({self.dz:+d} from the {'line' if self.check else 'candidate'}) · bar 500 nm"
                            + self._partner_text(c))
 
     def _partner_text(self, c):
@@ -313,7 +332,7 @@ class ReviewDialog(QtWidgets.QDialog):
             elif c is not None:
                 self.lbl_z.setText(self.lbl_z.text().split(" · partner")[0] + " · partners still loading…")
             return
-        if not P.cands:
+        if not P.cands and action != "undo":
             return
         P._hold = False                       # here the next candidate comes straight away
         stay = P.ck_stay.isChecked()
@@ -341,6 +360,8 @@ class ReviewDialog(QtWidgets.QDialog):
     def keyPressEvent(self, ev):
         k = ev.key()
         m = {QtCore.Qt.Key_Y: "accept", QtCore.Qt.Key_N: "reject", QtCore.Qt.Key_J: "skip", QtCore.Qt.Key_K: "back", QtCore.Qt.Key_P: "partner"}
+        if self.check:
+            m[QtCore.Qt.Key_U] = "undo"
         if k in m:
             self._act(m[k])
         elif k in (QtCore.Qt.Key_Up, QtCore.Qt.Key_W, QtCore.Qt.Key_Period, QtCore.Qt.Key_Greater):
@@ -367,6 +388,8 @@ class ReviewDialog(QtWidgets.QDialog):
         ev.accept()
 
     def closeEvent(self, ev):
+        if self.check and hasattr(self.panel, "end_check"):
+            self.panel.end_check()
         self._timer.stop()
         self._pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(ev)

@@ -564,6 +564,60 @@ class AnnotateTab(QtWidgets.QWidget):
         self._dirty = True
         self._autosave()
 
+    def _syn_layer_json(self, create=False):
+        if self._restore is None:
+            self._restore = self._state_for_save()
+        layers = self._restore.setdefault("layers", [])
+        syn = [l for l in layers if l.get("name") == "synapses"]
+        if not syn and create:
+            layers.append({"type": "annotation", "name": "synapses", "annotations": []})
+            syn = [layers[-1]]
+        return syn[0] if syn else None
+
+    def _lines_changed(self):
+        self.sess.classify([(i, a, b) for i, a, b in lines_from_state(self._restore)])
+        self._refresh_synapses()
+        self._dirty = True
+        self._autosave()
+
+    def line_notes(self):
+        """{line id: description} of the synapse lines."""
+        st = self._state_for_save()
+        for l in st.get("layers", []):
+            if l.get("name") == "synapses":
+                return {str(x.get("id")): (x.get("description") or "") for x in l.get("annotations", [])}
+        return {}
+
+    def remove_line(self, aid):
+        """Delete a synapse line; returns (pointA, pointB, description) for undo, or None."""
+        if self.ngl is not None:
+            return self.ngl.remove_line(aid)
+        syn = self._syn_layer_json()
+        if syn is None:
+            return None
+        anns = syn.get("annotations", [])
+        for k, x in enumerate(anns):
+            if str(x.get("id")) == str(aid):
+                del anns[k]
+                self._lines_changed()
+                return np.asarray(x["pointA"], float), np.asarray(x["pointB"], float), x.get("description")
+        return None
+
+    def set_line_note(self, aid, text):
+        if self.ngl is not None:
+            return self.ngl.set_line_note(aid, text)
+        syn = self._syn_layer_json()
+        for x in (syn or {}).get("annotations", []):
+            if str(x.get("id")) == str(aid):
+                if text:
+                    x["description"] = text
+                else:
+                    x.pop("description", None)
+                self._dirty = True
+                self._autosave()
+                return True
+        return False
+
     def _state_for_save(self, st=None):
         if self.ngl is not None:
             return (st or self.ngl.viewer.state).to_json()
