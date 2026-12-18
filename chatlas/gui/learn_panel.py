@@ -341,13 +341,18 @@ class LearnPanel(QtWidgets.QWidget):
             self.lbl_model.setText("this cell's own network from an earlier session is loaded when needed")
 
     def _refresh(self):
-        from ..core.synlearn import torch_available
+        from ..core import synlearn as _sl
         has = getattr(self.tab, "sess", None) is not None
-        tav = torch_available()
+        tav = _sl.torch_available()
         self.lbl_torch.setVisible(not tav)
         self.btn_torch.setVisible(not tav)
         if not tav:
-            self.lbl_torch.setText("The synapse learner needs PyTorch, which is not installed yet.")
+            if _sl.TORCH_ERROR in ("", "missing"):
+                self.lbl_torch.setText("The synapse learner needs PyTorch, which is not installed yet.")
+                self.btn_torch.setText("Install PyTorch (about 200–300 MB, needs internet)")
+            else:
+                self.lbl_torch.setText(_sl.torch_problem_text(_sl.TORCH_ERROR))
+                self.btn_torch.setText("Reinstall PyTorch")
         busy = self._job is not None
         for b in (self.btn_em, self.btn_dl):
             b.setEnabled(has and not busy)
@@ -480,6 +485,14 @@ class LearnPanel(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------ PyTorch
     def install_torch(self):
+        def _cuda_note():
+            try:
+                r = subprocess.run([sys.executable, "-s", "-c", "import torch; print(torch.cuda.is_available() or "
+                                    "bool(getattr(torch.backends,'mps',None) and torch.backends.mps.is_available()))"],
+                                   capture_output=True, text=True, timeout=60)
+                return r.stdout.strip() == "True"
+            except Exception:
+                return False
         if QtWidgets.QMessageBox.question(
                 self, "Install PyTorch", "Download and install PyTorch into ChATlas's Python (about 200–300 MB)?") \
                 != QtWidgets.QMessageBox.Yes:
@@ -487,17 +500,37 @@ class LearnPanel(QtWidgets.QWidget):
 
         def job(log, progress, cancelled):
             progress(0, 0, "installing PyTorch (this takes a few minutes)")
-            r = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-                                "--no-warn-script-location", "torch", "imagecodecs"], capture_output=True, text=True)
+            # -s: like ChATlas itself, ignore the user's own Python folder, so torch lands where ChATlas looks for it
+            r = subprocess.run([sys.executable, "-s", "-m", "pip", "install", "--disable-pip-version-check",
+                                "--no-warn-script-location", "--upgrade", "--force-reinstall", "--no-deps", "torch"],
+                               capture_output=True, text=True) if self.btn_torch.text().startswith("Reinstall") else None
+            if r is None or r.returncode == 0:
+                r = subprocess.run([sys.executable, "-s", "-m", "pip", "install", "--disable-pip-version-check",
+                                    "--no-warn-script-location", "torch", "imagecodecs"], capture_output=True, text=True)
+            out = (r.stdout or "") + (r.stderr or "")
             if r.returncode != 0:
-                raise RuntimeError("pip could not install PyTorch:\n" + (r.stderr or r.stdout)[-2500:])
+                raise RuntimeError("pip could not install PyTorch:\n" + out[-2500:])
+            if "Defaulting to user installation" in out:
+                raise RuntimeError("PyTorch went into your own Python folder, because ChATlas's folder is not writable "
+                                   f"({os.path.dirname(sys.executable)}). Reinstall ChATlas for your user only, "
+                                   "or run ChATlas once as administrator and install PyTorch again.")
+            # does it start? (in a fresh Python, the same way ChATlas starts)
+            t = subprocess.run([sys.executable, "-s", "-c", "import torch; print(torch.__version__)"],
+                               capture_output=True, text=True)
+            if t.returncode != 0:
+                err = (t.stderr or t.stdout).strip().splitlines()
+                raise RuntimeError("PyTorch is installed but does not start:\n" + "\n".join(err[-6:]) +
+                                   ("\n\nOn Windows this usually means the Microsoft Visual C++ Redistributable (x64) "
+                                    "is missing: install it from Microsoft, then restart ChATlas."
+                                    if any("dll" in l.lower() for l in err) else ""))
+            log(f"PyTorch {t.stdout.strip()} works" + ("" if _cuda_note() else " (no NVIDIA GPU: training runs on the processor)"))
             return True
 
         def done(_):
             self._job = None
             import importlib
             importlib.invalidate_caches()
-            self.tab.log("PyTorch installed")
+            self.tab.log("PyTorch installed and working")
             self._refresh()
         self._start(job, done)
 

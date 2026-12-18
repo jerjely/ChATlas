@@ -26,12 +26,32 @@ JITTER = np.array([4, 4, 1])            # random shifts during training
 KINDS = ("input", "output")
 
 
+TORCH_ERROR = ""          # why the last import failed: "" (works), "missing" or the error text
+
+
 def torch_available():
+    global TORCH_ERROR
     try:
         import torch  # noqa: F401
+        TORCH_ERROR = ""
         return True
-    except Exception:
+    except ModuleNotFoundError as e:
+        TORCH_ERROR = "missing" if getattr(e, "name", "") in ("torch", None) else f"{type(e).__name__}: {e}"
         return False
+    except Exception as e:                       # installed but cannot start (e.g. a DLL that Windows lacks)
+        TORCH_ERROR = f"{type(e).__name__}: {e}"
+        return False
+
+
+def torch_problem_text(err):
+    """What to tell the person when PyTorch is there but does not start."""
+    hint = ""
+    if "dll" in err.lower() or "winerror 126" in err.lower() or "winerror 127" in err.lower() \
+            or "winerror 193" in err.lower():
+        hint = ("This usually means Windows lacks Microsoft's Visual C++ runtime, which PyTorch needs: install the "
+                "<b>Microsoft Visual C++ Redistributable (x64)</b>, then restart ChATlas.")
+    return ("PyTorch is installed but does not start:<br><small><code>" + err[:400].replace("<", "&lt;") +
+            "</code></small>" + ("<br>" + hint if hint else ""))
 
 
 def best_device():
