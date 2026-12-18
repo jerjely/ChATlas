@@ -487,7 +487,8 @@ class LearnPanel(QtWidgets.QWidget):
     def install_torch(self):
         def _cuda_note():
             try:
-                r = subprocess.run([sys.executable, "-s", "-c", "import torch; print(torch.cuda.is_available() or "
+                r = subprocess.run([sys.executable, "-s", "-c", "from chatlas.core.synlearn import prepare_torch; "
+                                    "prepare_torch(); import torch; print(torch.cuda.is_available() or "
                                     "bool(getattr(torch.backends,'mps',None) and torch.backends.mps.is_available()))"],
                                    capture_output=True, text=True, timeout=60)
                 return r.stdout.strip() == "True"
@@ -515,14 +516,15 @@ class LearnPanel(QtWidgets.QWidget):
                                    f"({os.path.dirname(sys.executable)}). Reinstall ChATlas for your user only, "
                                    "or run ChATlas once as administrator and install PyTorch again.")
             # does it start? (in a fresh Python, the same way ChATlas starts)
-            t = subprocess.run([sys.executable, "-s", "-c", "import torch; print(torch.__version__)"],
-                               capture_output=True, text=True)
+            t = subprocess.run([sys.executable, "-s", "-c",
+                                "from chatlas.core.synlearn import prepare_torch; prepare_torch(); "
+                                "import torch; print(torch.__version__)"], capture_output=True, text=True)
             if t.returncode != 0:
+                from ..core.synlearn import torch_hint
                 err = (t.stderr or t.stdout).strip().splitlines()
+                hint = torch_hint("\n".join(err)).replace("<b>", "").replace("</b>", "")
                 raise RuntimeError("PyTorch is installed but does not start:\n" + "\n".join(err[-6:]) +
-                                   ("\n\nOn Windows this usually means the Microsoft Visual C++ Redistributable (x64) "
-                                    "is missing: install it from Microsoft, then restart ChATlas."
-                                    if any("dll" in l.lower() for l in err) else ""))
+                                   ("\n\n" + hint if hint else ""))
             log(f"PyTorch {t.stdout.strip()} works" + ("" if _cuda_note() else " (no NVIDIA GPU: training runs on the processor)"))
             return True
 

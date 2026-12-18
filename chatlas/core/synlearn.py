@@ -27,11 +27,49 @@ KINDS = ("input", "output")
 
 
 TORCH_ERROR = ""          # why the last import failed: "" (works), "missing" or the error text
+_PREPARED = False
+
+
+def prepare_torch():
+    """Run before PyTorch is first imported.
+    * Windows: PyTorch looks for its OpenMP library (libiomp5md.dll) also in the environment's Library\\bin, where the
+      scientific stack keeps LLVM's library of the same name, which lacks functions PyTorch needs ('The specified
+      procedure could not be found'). Loading PyTorch's own copy first binds that name to the right one.
+    * ChATlas keeps math libraries single-threaded (OMP_NUM_THREADS=1, for VTK/Qt); PyTorch's own work on the
+      processor gets all cores but one instead."""
+    global _PREPARED
+    if _PREPARED:
+        return
+    import importlib.util
+    import sys
+    try:
+        spec = importlib.util.find_spec("torch")
+    except Exception:
+        spec = None
+    if spec is None or not spec.submodule_search_locations:
+        return                                   # not installed (yet): try again next time
+    _PREPARED = True
+    if sys.platform == "win32":
+        import ctypes
+        lib = os.path.join(list(spec.submodule_search_locations)[0], "lib")
+        for name in ("libiomp5md.dll",):
+            p = os.path.join(lib, name)
+            if os.path.exists(p):
+                try:
+                    ctypes.WinDLL(p)
+                except OSError:
+                    pass
+    try:
+        import torch
+        torch.set_num_threads(max(1, (os.cpu_count() or 2) - 1))
+    except Exception:
+        pass
 
 
 def torch_available():
     global TORCH_ERROR
     try:
+        prepare_torch()
         import torch  # noqa: F401
         TORCH_ERROR = ""
         return True
@@ -43,13 +81,20 @@ def torch_available():
         return False
 
 
+def torch_hint(err):
+    e = err.lower()
+    if "procedure could not be found" in e or "winerror 127" in e:
+        return ("Windows found PyTorch's libraries but loaded an older library of the same name from elsewhere "
+                "(a version clash). Restart ChATlas; if it stays, use 'Reinstall PyTorch'.")
+    if "dll" in e or "winerror 126" in e or "winerror 193" in e:
+        return ("This usually means Windows lacks Microsoft's Visual C++ runtime, which PyTorch needs: install the "
+                "<b>Microsoft Visual C++ Redistributable (x64)</b>, then restart ChATlas.")
+    return ""
+
+
 def torch_problem_text(err):
     """What to tell the person when PyTorch is there but does not start."""
-    hint = ""
-    if "dll" in err.lower() or "winerror 126" in err.lower() or "winerror 127" in err.lower() \
-            or "winerror 193" in err.lower():
-        hint = ("This usually means Windows lacks Microsoft's Visual C++ runtime, which PyTorch needs: install the "
-                "<b>Microsoft Visual C++ Redistributable (x64)</b>, then restart ChATlas.")
+    hint = torch_hint(err)
     return ("PyTorch is installed but does not start:<br><small><code>" + err[:400].replace("<", "&lt;") +
             "</code></small>" + ("<br>" + hint if hint else ""))
 

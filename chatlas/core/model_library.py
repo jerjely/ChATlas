@@ -220,6 +220,8 @@ def network_info(path):
     st = os.stat(path)
     key = (path, st.st_mtime_ns, st.st_size)
     if key not in _info_cache:
+        from .synlearn import prepare_torch
+        prepare_torch()
         import torch
         d = torch.load(path, map_location="cpu", weights_only=False)
         n = d.get("n_train") or (None, None)
@@ -251,6 +253,8 @@ def my_networks(folder=None):
 
 def rename_network(path, name):
     """Give one of the person's own networks a new name (written into the file)."""
+    from .synlearn import prepare_torch
+    prepare_torch()
     import torch
     name = str(name).strip()
     if not name:
@@ -336,6 +340,8 @@ def _upload(token, release, name, data, content_type="application/octet-stream")
 def publish(model_path, name, cell_type="", description="", token=None, log=print, extra=None):
     """Upload a trained model (.pt) as a new version of the shared model called `name`, and update models.json.
     Returns the new index entry."""
+    from .synlearn import prepare_torch
+    prepare_torch()
     import torch
     token = token or load_token()
     if not token:
