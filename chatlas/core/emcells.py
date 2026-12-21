@@ -52,6 +52,9 @@ class CloudCellSource:
         log(f"cell-only EM: image level {self.img_mip}, segmentation level {self.seg_mip} "
             f"(x{self.seg_factor.tolist()}); getting the cell's supervoxels")
         self.cave = cave
+        if root is None:                                 # a viewer of crops: no cell mask needed
+            self.leaves = np.zeros(0, np.uint64)
+            return
         self.leaves = np.unique(np.asarray(cave.client.chunkedgraph.get_leaves(int(root)), dtype=np.uint64))
         log(f"cell-only EM: {len(self.leaves):,} supervoxels")
 
@@ -240,7 +243,10 @@ class CellEMStore:
                 self._mem.move_to_end(b)
                 return self._mem[b]
             lk = self._block_locks.setdefault(b, threading.Lock())
-        with lk:                                       # one download per block, others wait for it
+        # one download per block, others wait for it; never wait forever on one that hangs (or at all without fetch)
+        if not lk.acquire(timeout=STALL_S if fetch else 0.5):
+            return None
+        try:
             with self._lock:
                 if b in self._mem:
                     return self._mem[b]
@@ -267,6 +273,8 @@ class CellEMStore:
                 while len(self._mem) > self._mem_max:
                     self._mem.popitem(last=False)
             return out
+        finally:
+            lk.release()
 
     def _build(self, b):
         from scipy.ndimage import distance_transform_edt
@@ -304,7 +312,15 @@ class CellEMStore:
         ex = ThreadPoolExecutor(workers)
         try:
             futs = {ex.submit(self.block, k): k for k in todo}
-            for i, f in enumerate(as_completed(futs)):
+            for i, f in enumerate(_as_completed_or_stall(futs, cancelled)):
+                if f is None:                            # no block arrived for STALL_S: the server stopped answering
+                    left = [k for g, k in futs.items() if not g.done()]
+                    failed += len(left)
+                    self.last_error = (f"the EM server stopped answering ({len(left)} block(s) did not arrive within "
+                                       f"{STALL_S:.0f} s)")
+                    for g in futs:
+                        g.cancel()
+                    break
                 try:
                     f.result()
                 except Exception as e:
@@ -347,6 +363,30 @@ class CellEMStore:
             em[dst] = blk[0][src]
             mask[dst] = blk[1][src]
         return em, mask
+
+
+STALL_S = 120.0            # a download that sends nothing for this long is given up (the server sometimes hangs)
+
+
+def _as_completed_or_stall(futs, cancelled=lambda: False, stall_s=None, poll_s=1.0):
+    """Like as_completed, but yields None (once, then stops) when nothing completes for `stall_s` seconds, and
+    stops when `cancelled()` (checked every `poll_s`), so a hung HTTP request never freezes the caller."""
+    import time
+    from concurrent.futures import FIRST_COMPLETED, wait
+    stall_s = STALL_S if stall_s is None else stall_s
+    pending = set(futs)
+    last = time.monotonic()
+    while pending:
+        done, pending = wait(pending, timeout=poll_s, return_when=FIRST_COMPLETED)
+        for f in done:
+            yield f
+        if done:
+            last = time.monotonic()
+        elif cancelled():
+            return
+        elif time.monotonic() - last > stall_s:
+            yield None
+            return
 
 
 class _NGArray:

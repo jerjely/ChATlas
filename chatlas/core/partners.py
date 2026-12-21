@@ -77,6 +77,7 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
     syn_nm = xyz * res
     ann[["sx", "sy", "sz"]] = syn_nm / vox_nm          # synapse position in table voxels
     R.target = target
+    R.res_nm = np.asarray(res, float)                   # the lines' own resolution (A/B columns)
     log(f"target cell (most frequent end): {target}; A on target {on_A.sum()}, B on target {on_B.sum()}, "
         f"partners {ann.loc[ann.partner != 0, 'partner'].nunique()}")
     if parsed.get("segments"):
@@ -130,7 +131,7 @@ def run_partner_pipeline(parsed, cave, meshes, s, log=print, progress=None, canc
     known = len(bc_partners) + len(refs) - (len(ids) - (t_uvw is None))
     log(f"stratification: {known} cell(s) measured before, {len(ids)} mesh(es) needed"
         + ("" if t_uvw is None else " (target's arbor from the cache)"))
-    avail = meshes.ensure(ids, progress=progress, log=log, cancelled=cancelled) if ids else set()
+    avail = meshes.ensure_points(ids, s.samples_per_um2_cell, progress=progress, log=log, cancelled=cancelled) if ids else set()
 
     def measure(df):
         rows = []

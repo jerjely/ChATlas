@@ -122,7 +122,7 @@ class MeshStore:
             return 0
         files = sorted(self._files(), key=lambda f: f[3])           # oldest use first
         total = sum(f[2] for f in files)
-        protect = set(int(x) for x in protect)
+        protect = set(int(x) for x in protect) | _annotated_cells()   # never the cells you annotate
         removed = 0
         for path, name, size, mtime in files:
             if total <= limit:
@@ -141,19 +141,58 @@ class MeshStore:
         _touch(self.path(rid))
         return trimesh.load(self.path(rid), process=False)
 
+    # ---- surface samples kept on disk (small: a few hundred kB per cell, never removed with the meshes) ----
+    POINTS_MAX = 200_000            # larger samples (annotation surfaces) are not kept on disk
+
+    def _ppath(self, rid, per_um2, max_n):
+        from .partner_cache import CACHE_DIR
+        return os.path.join(CACHE_DIR, "points", f"{int(rid)}_{float(per_um2):g}_{int(max_n or self.s.max_samples)}.npy")
+
+    def has_points(self, rid, per_um2, max_n=None):
+        """True if a surface sample of this cell is on disk: it can be measured without its mesh."""
+        return (int(rid), per_um2, max_n) in self._pts or os.path.exists(self._ppath(rid, per_um2, max_n))
+
     def sample(self, rid, per_um2, max_n=None, keep=True):
-        """Area-uniform surface points in µm (kept in memory as float32 unless keep=False)."""
+        """Area-uniform surface points in µm (kept in memory as float32 unless keep=False). A sample is also saved
+        on disk, so the cell is never downloaded again for it, whatever happens to the mesh cache."""
         key = (int(rid), per_um2, max_n)
         if key in self._pts:
             return self._pts[key].astype(float)
-        tm = self.load(rid)
-        n = int(np.clip(tm.area / 1e6 * per_um2, 2000, max_n or self.s.max_samples))
-        p = (_sample_low_memory(tm, n) / 1000.0).astype(np.float32)
-        del tm
-        gc.collect()
+        cap = max_n or self.s.max_samples
+        pp = self._ppath(rid, per_um2, max_n) if cap <= self.POINTS_MAX else None
+        p = None
+        if pp and os.path.exists(pp):
+            try:
+                p = np.load(pp).astype(np.float32)
+            except Exception:
+                p = None
+        if p is None:
+            tm = self.load(rid)
+            n = int(np.clip(tm.area / 1e6 * per_um2, 2000, cap))
+            p = (_sample_low_memory(tm, n) / 1000.0).astype(np.float32)
+            del tm
+            gc.collect()
+            if pp:
+                try:
+                    os.makedirs(os.path.dirname(pp), exist_ok=True)
+                    np.save(pp + ".tmp.npy", p)
+                    os.replace(pp + ".tmp.npy", pp)
+                except OSError:
+                    pass
         if keep:
             self._pts[key] = p
         return p.astype(float)
+
+    def ensure_points(self, ids, per_um2, max_n=None, progress=None, log=None, cancelled=lambda: False):
+        """Like ensure, for cells that are only to be sampled: those with a sample on disk need no mesh.
+        Returns the set of IDs that can be sampled."""
+        ids = list(dict.fromkeys(int(r) for r in ids))
+        known = {r for r in ids if self.has_points(r, per_um2, max_n)}
+        need = [r for r in ids if r not in known]
+        if log and known:
+            log(f"surface samples on disk for {len(known)} of {len(ids)} cell(s): no mesh needed for them")
+        avail = self.ensure(need, progress=progress, log=log, cancelled=cancelled) if need else set()
+        return known | set(avail)
 
     def simplified(self, rid, n_faces):
         """(vertices µm, faces) simplified to ~n_faces; cached on disk."""
@@ -166,6 +205,22 @@ class MeshStore:
             tm = simplify(tm, n_faces)
             tm.export(f_dec)
         return np.asarray(tm.vertices) / 1000.0, np.asarray(tm.faces)
+
+
+def _annotated_cells():
+    """Root IDs with a saved annotation session: their meshes (and the simplified mesh the session's progress is
+    stored on) are kept whatever the cache limit, so a session never has to start its progress again."""
+    try:
+        from .annotate import SESSION_DIR
+        out = set()
+        for n in os.listdir(SESSION_DIR):
+            if n.startswith("target_") and n.endswith(".json") and "backup" not in n:
+                stem = n[len("target_"):-len(".json")]
+                if stem.isdigit():
+                    out.add(int(stem))
+        return out
+    except Exception:
+        return set()
 
 
 def _touch(path):

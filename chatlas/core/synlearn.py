@@ -22,6 +22,10 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 PATCH = np.array([48, 48, 12])          # x, y, z voxels (0.77 x 0.77 x 0.48 µm at 16 x 16 x 40 nm)
+# 'no synapse' examples keep this far from every line end: beyond half a patch diagonal, so no annotated
+# synapse sits at a counterexample's centre, but close enough that densely innervated cells keep membrane to learn from
+NEG_CLEAR_UM = 0.6
+MIN_KIND = 10              # fewest examples of a kind (input / output) for the network to learn it
 JITTER = np.array([4, 4, 1])            # random shifts during training
 KINDS = ("input", "output")
 
@@ -35,8 +39,8 @@ def prepare_torch():
     * Windows: PyTorch looks for its OpenMP library (libiomp5md.dll) also in the environment's Library\\bin, where the
       scientific stack keeps LLVM's library of the same name, which lacks functions PyTorch needs ('The specified
       procedure could not be found'). Loading PyTorch's own copy first binds that name to the right one.
-    * ChATlas keeps math libraries single-threaded (OMP_NUM_THREADS=1, for VTK/Qt); PyTorch's own work on the
-      processor gets all cores but one instead."""
+    * Windows: ChATlas keeps math libraries single-threaded (OMP_NUM_THREADS=1, for VTK/Qt); PyTorch's own work on
+      the processor gets all cores but one instead. macOS/Linux keep one thread (two OpenMP libraries there)."""
     global _PREPARED
     if _PREPARED:
         return
@@ -50,6 +54,7 @@ def prepare_torch():
         return                                   # not installed (yet): try again next time
     _PREPARED = True
     if sys.platform == "win32":
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         import ctypes
         lib = os.path.join(list(spec.submodule_search_locations)[0], "lib")
         for name in ("libiomp5md.dll",):
@@ -59,11 +64,15 @@ def prepare_torch():
                     ctypes.WinDLL(p)
                 except OSError:
                     pass
-    try:
-        import torch
-        torch.set_num_threads(max(1, (os.cpu_count() or 2) - 1))
-    except Exception:
-        pass
+    if sys.platform == "win32":
+        # Windows has no GPU path here: give PyTorch's own work the processor's cores. (Not on macOS/Linux: there
+        # a second OpenMP library is loaded beside PyTorch's, and running both multi-threaded crashes the app.)
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+        try:
+            import torch
+            torch.set_num_threads(max(1, (os.cpu_count() or 2) - 1))
+        except Exception:
+            pass
 
 
 def torch_available():
@@ -209,19 +218,25 @@ class CellData:
         surf = S.touch_tree.data
         known = self.checked_at(surf)
         ok = known.any(1)
+        n_checked = int(ok.sum())
         if all_ends:
             from scipy.spatial import cKDTree
             d, _ = cKDTree(np.asarray(all_ends)).query(surf)
-            ok &= d > 1.0
+            ok &= d > NEG_CLEAR_UM
+        n_near = n_checked - int(ok.sum())
         idx = np.flatnonzero(ok)
         max_neg = max_neg or max(1500, 12 * max(len(syn), 1))
         if len(idx) > max_neg:
-            # spread over the checked membrane: thin to a 0.5 µm grid first, then sample
+            # spread over the checked membrane: one point per 0.5 µm grid cell first, then sample; on thin
+            # dendrites the grid keeps few points, so top up from the rest (other positions around the membrane)
             g = np.floor(surf[idx] / 0.5).astype(np.int64)
             _, first = np.unique(g, axis=0, return_index=True)
-            idx = idx[first]
-            if len(idx) > max_neg:
-                idx = rng.choice(idx, max_neg, replace=False)
+            spread = idx[first]
+            if len(spread) > max_neg:
+                idx = rng.choice(spread, max_neg, replace=False)
+            else:
+                rest = np.setdiff1d(idx, spread, assume_unique=True)
+                idx = np.r_[spread, rng.choice(rest, min(len(rest), max_neg - len(spread)), replace=False)]
         N_um, N_known = surf[idx], known[idx]
         R_um = np.array([p for p, _ in self.rejected]).reshape(-1, 3)
         R_known = np.array([[k == kk for kk in KINDS] for _, k in self.rejected], bool).reshape(-1, 2)
@@ -229,7 +244,10 @@ class CellData:
             # a rejection right next to a line is a misplaced proposal of a real synapse, not "no synapse": skip it
             from scipy.spatial import cKDTree
             d, _ = cKDTree(np.asarray(all_ends)).query(R_um)
-            R_um, R_known = R_um[d > 1.0], R_known[d > 1.0]
+            R_um, R_known = R_um[d > NEG_CLEAR_UM], R_known[d > NEG_CLEAR_UM]
+        # where the 'no synapse' examples come from (membrane points on the 0.5 µm grid of the surface sample)
+        self.neg_stats = dict(synapses=len(mids_um), checked=n_checked, near_lines=n_near, membrane=len(N_um),
+                              rejected=len(R_um))
         centres_um = np.concatenate([mids_um, N_um, R_um])
         labels = np.concatenate([P_lab, np.zeros((len(N_um) + len(R_um), 2))])
         knowns = np.concatenate([P_known, N_known, R_known]).astype(bool)
@@ -237,18 +255,20 @@ class CellData:
         anys = np.r_[P_any, np.zeros(len(N_um) + len(R_um), bool)]
         return S.um_to_vox(centres_um), labels, knowns, is_pos, anys
 
-    def patches(self, centres_vox, extra=(0, 0, 0), progress=None, cancelled=lambda: False):
-        """(N, 2, z, y, x) uint8 patches (EM, mask*255), sized PATCH + 2*extra, from the cached/fetched blocks."""
+    def patches(self, centres_vox, extra=(0, 0, 0), progress=None, cancelled=lambda: False, fetch=True):
+        """(N, 2, z, y, x) uint8 patches (EM, mask*255), sized PATCH + 2*extra, from the cached/fetched blocks.
+        fetch=False: only blocks already downloaded (the rest stay blank)."""
         size = PATCH + 2 * np.asarray(extra)
         c = np.round(np.asarray(centres_vox, float)).astype(np.int64).reshape(-1, 3)
         out = np.zeros((len(c), 2, size[2], size[1], size[0]), np.uint8)
         # fetch blocks first (in parallel), then cut
-        keys = self.store.blocks_for(c, margin_vox=size // 2 + 1)
-        self.store.prefetch(keys, progress=progress, cancelled=cancelled)
+        if fetch:
+            keys = self.store.blocks_for(c, margin_vox=size // 2 + 1)
+            self.store.prefetch(keys, progress=progress, cancelled=cancelled)
         order = np.lexsort((c[:, 0] // self.store.B[0], c[:, 1] // self.store.B[1], c[:, 2] // self.store.B[2]))
         for n, i in enumerate(order):
             lo = c[i] - size // 2
-            em, m = self.store.region(lo, lo + size)
+            em, m = self.store.region(lo, lo + size, fetch=fetch)
             out[i, 0] = em.transpose(2, 1, 0)
             out[i, 1] = m.transpose(2, 1, 0) * np.uint8(255)
             if progress and n % 500 == 0:
@@ -280,8 +300,8 @@ class SynapseLearner:
     def _checked_at(self, pts_um):
         return self.target.checked_at(pts_um)
 
-    def patches(self, centres_vox, extra=(0, 0, 0), progress=None, cancelled=lambda: False):
-        return self.target.patches(centres_vox, extra, progress, cancelled)
+    def patches(self, centres_vox, extra=(0, 0, 0), progress=None, cancelled=lambda: False, fetch=True):
+        return self.target.patches(centres_vox, extra, progress, cancelled, fetch=fetch)
 
     # ------------------------------------------------------------------ training
     @staticmethod
@@ -395,6 +415,13 @@ class SynapseLearner:
             log(f"synapse learner, {d.name}: {int(P.sum())} synapses"
                 + (f" (all {d.fixed_kind}s)" if d.fixed_kind else ("" if d.direction_known else " (direction unknown)"))
                 + f", {int((~P).sum())} non-synapse examples")
+            ns = getattr(d, "neg_stats", None)
+            if ns:
+                log(f"   'no synapse' examples: {ns['membrane']} from checked membrane ({ns['checked']} checked surface points, "
+                    f"{ns['near_lines']} of them within {NEG_CLEAR_UM:g} µm of a line), {ns['rejected']} from your rejections")
+                if int((~P).sum()) < 2 * int(P.sum()):
+                    log("   WARNING: fewer than two 'no synapse' examples per synapse: the network will learn to say "
+                        "'synapse' almost everywhere. Mark finished parts as checked, or review candidates and reject the wrong ones.")
             X = d.patches(C, extra=JITTER, progress=progress, cancelled=cancelled)
             if cancelled():
                 raise RuntimeError("cancelled")
@@ -409,7 +436,16 @@ class SynapseLearner:
             raise ValueError("fewer than 10 synapses to learn from: annotate more (50+ is better) or add a reference cell")
         X, Y, K, P, A, H = (np.concatenate([p[i] for p in parts]) for i in range(6))
         # kinds the model can tell: those with labelled synapses (a kind never shown stays at chance: ignore it)
-        self.kinds_learnt = [k for j, k in enumerate(KINDS) if (K[:, j] & (Y[:, j] > 0)).any()] or list(KINDS)
+        # (at least MIN_KIND examples of each: one stray line drawn the wrong way must not make a second, untrained
+        # detector that then claims every spot, so a scan for the real kind finds nothing)
+        n_pos_k = [int((K[:, j] & (Y[:, j] > 0)).sum()) for j in range(len(KINDS))]
+        n_neg_k = [int((K[:, j] & (Y[:, j] == 0)).sum()) for j in range(len(KINDS))]
+        self.kinds_learnt = [k for j, k in enumerate(KINDS) if n_pos_k[j] >= MIN_KIND and n_neg_k[j] >= MIN_KIND] or \
+            [KINDS[int(np.argmax(n_pos_k))]]
+        for j, k in enumerate(KINDS):
+            if 0 < n_pos_k[j] and k not in self.kinds_learnt:
+                log(f"synapse learner: only {n_pos_k[j]} {k} line(s) (or no 'no synapse' ground for {k}s): "
+                    f"{k}s are not learnt — check them with 'Check my lines one by one'")
         log("synapse learner learns: " + " and ".join(self.kinds_learnt) + (" (and 'synapse here')" if A.any() else ""))
         metrics = {}
         total = epochs + epochs // 2
@@ -507,16 +543,31 @@ class SynapseLearner:
             if fut is not None:
                 fut.result()
             fut = ahead.submit(fetch, order[starts[n + 1]:starts[n + 1] + chunk]) if n + 1 < len(starts) else None
-            X = self.patches(vox[ii], progress=None, cancelled=cancelled)
+            X = self.patches(vox[ii], progress=None, cancelled=cancelled, fetch=False)   # the blocks fetched above
             if cancelled():
                 break
-            probs[ii] = self.predict(X)
-            scored[ii] = True
+            have = X[:, 0].reshape(len(X), -1).any(1)        # no EM there: a download that failed or hung
+            probs[ii[have]] = self.predict(X[have]) if have.any() else probs[ii[have]]
+            scored[ii[have]] = True
         ahead.shutdown(wait=False, cancel_futures=True)
+        n_missing = int((~scored).sum()) if not cancelled() else 0
+        if n_missing:
+            err = getattr(self.store, "last_error", None)
+            log(f"synapse learner: {n_missing:,} membrane points not scanned, their EM did not download"
+                + (f" ({err})" if err else "") + "; they stay 'not checked': Find synapses again later picks them up")
         # what the model looked at (all of it unless cancelled): becomes 'checked' once its proposals are reviewed
         self.last_scan = dict(pts=np.vstack([skipped, pts[scored]]), kinds=tuple(kinds), threshold=float(threshold))
         # presence = input or output (only the kinds the model learnt); direction = the likelier of those
-        learnt = [KINDS.index(k) for k in (getattr(self, "kinds_learnt", None) or KINDS)]
+        names = list(getattr(self, "kinds_learnt", None) or KINDS)
+        m = self.metrics or {}
+        if len(names) > 1 and any(isinstance(m.get(k), dict) for k in names):
+            # a kind the hold-out test never saw (no held-out examples) was learnt from almost nothing: ignore it
+            tested = [k for k in names if isinstance(m.get(k), dict)]
+            if tested != names:
+                log("synapse learner: " + ", ".join(k + "s" for k in names if k not in tested)
+                    + " left out of this scan (too few examples to learn them)")
+            names = tested
+        learnt = [KINDS.index(k) for k in names]
         pl = probs.copy()
         for j in range(2):
             if j not in learnt:
@@ -680,7 +731,9 @@ def _metrics(pr, Y, K, P, A):
         sel = K[:, j]
         y, p = Y[sel, j], pr[sel, j]
         if y.sum() >= 1 and (1 - y).sum() >= 1:
+            tk = float(np.clip(np.quantile(p[y > 0], 0.1), 0.02, 0.98))
             m[k] = dict(n_syn=int(y.sum()), n_non=int((1 - y).sum()), auc=float(roc_auc_score(y, p)),
+                        recall_at_t=float((p[y > 0] >= tk).mean()), false_pos_at_t=float((p[y == 0] >= tk).mean()),
                         ap=float(average_precision_score(y, p)),
                         threshold_90=float(np.clip(np.quantile(p[y > 0], 0.1), 0.02, 0.98)),
                         recall_at_0_5=float((p[y > 0] >= 0.5).mean()), false_pos_at_0_5=float((p[y == 0] >= 0.5).mean()))

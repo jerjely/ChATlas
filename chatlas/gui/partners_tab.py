@@ -127,7 +127,17 @@ class PartnersTab(QtWidgets.QWidget):
         self.viewer.visibilityChanged.connect(self._hidden_in_3d)
         self.viewer.menu_extra = self._mesh_menu_extra
         box = QtWidgets.QWidget(); vb = QtWidgets.QVBoxLayout(box); vb.setContentsMargins(0, 0, 0, 0)
+        self.lbl_sel = QtWidgets.QLabel("click a partner, then:")
+        self.btn_syn_em = QtWidgets.QPushButton("Its synapses in the EM… (double-click)")
+        self.btn_syn_ngl = QtWidgets.QPushButton("Its synapses in Neuroglancer")
+        for b in (self.btn_syn_em, self.btn_syn_ngl):
+            b.setEnabled(False)
+        self.btn_syn_em.clicked.connect(lambda: self.show_partner_synapses())
+        self.btn_syn_ngl.clicked.connect(lambda: self.partner_synapses_ngl())
         vb.addWidget(self.tfilter); vb.addWidget(self.table)
+        sel = QtWidgets.QHBoxLayout(); sel.addWidget(self.lbl_sel, 1); sel.addWidget(self.btn_syn_em); sel.addWidget(self.btn_syn_ngl)
+        vb.addLayout(sel)
+        self.sel_partner = None
         right.addWidget(box)
         right.setSizes([650, 250])
         split.addWidget(right)
@@ -160,6 +170,7 @@ class PartnersTab(QtWidgets.QWidget):
         self.btn_depth.clicked.connect(self.show_depth)
         self.btn_export.clicked.connect(self.export)
         self.table.clicked.connect(self.row_clicked)
+        self.table.doubleClicked.connect(lambda idx: (self.row_clicked(idx), self.show_partner_synapses()))
 
     # ------------------------------------------------------------------ steps
     def load_state(self, path=None):
@@ -516,6 +527,73 @@ class PartnersTab(QtWidgets.QWidget):
                 self.viewer.plotter.set_focus(c)
                 self.viewer.mark(c, color="#ffffff", key="__sel__")
         self.log(f"partner {rid} (copied to clipboard)")
+        self.sel_partner = rid
+        n = int((self.R.ann.partner == rid).sum())
+        row = df.iloc[idx.row()]
+        t = row["best_type"] if "best_type" in row else ""
+        self.lbl_sel.setText(f"<b>{rid}</b> · {t} · {n} synapse{'s' if n != 1 else ''}")
+        for b in (self.btn_syn_em, self.btn_syn_ngl):
+            b.setEnabled(n > 0)
+
+    def _partner_items(self, rid):
+        R = self.R
+        a = R.ann[R.ann.partner == rid]
+        vox = np.asarray(self.ctx.settings.voxel_nm, float)
+        res = getattr(R, "res_nm", None)
+        if res is None and len(a):                     # results saved before 1.14.11: work it out from the site
+            r0 = a.iloc[0]
+            end = np.array([r0.Bx, r0.By, r0.Bz] if r0.get("target_end") == "B" else [r0.Ax, r0.Ay, r0.Az], float)
+            site = np.array([r0.sx, r0.sy, r0.sz], float)
+            if np.all(end != 0):
+                res = site / end * vox
+        items = []
+        for k, r in enumerate(a.itertuples()):
+            it = dict(site=(r.sx, r.sy, r.sz), label=f"{getattr(r, 'direction', '')} · line {r.annotation_id}")
+            if res is not None:
+                it["a"] = np.array([r.Ax, r.Ay, r.Az], float) * res / vox
+                it["b"] = np.array([r.Bx, r.By, r.Bz], float) * res / vox
+            items.append(it)
+        # along the target: nearest-neighbour order from the first, so J walks the cell instead of jumping around
+        if len(items) > 2:
+            P = np.array([i["site"] for i in items], float) * vox
+            order, left = [0], set(range(1, len(items)))
+            while left:
+                last = P[order[-1]]
+                nxt = min(left, key=lambda j: float(((P[j] - last) ** 2).sum()))
+                order.append(nxt); left.discard(nxt)
+            items = [items[i] for i in order]
+        return items
+
+    def show_partner_synapses(self, rid=None):
+        rid = rid or self.sel_partner
+        if not rid:
+            return
+        from .synapse_viewer import SynapseViewer
+        items = self._partner_items(rid)
+        if not items:
+            return
+        t = self.R.partners.loc[self.R.partners.root_id == rid, "best_type"]
+        title = f"Synapses of {rid} ({t.iloc[0] if len(t) else '?'}) with the target"
+        dlg = SynapseViewer(self, items, self.ctx.cave, self.ctx.settings.voxel_nm, self.R.target, rid, title,
+                            ngl_cb=lambda it: self.partner_synapses_ngl(rid, at=it["site"]))
+        dlg.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        dlg.show()
+        self.log(f"synapses of {rid}: {len(items)} (J/K to move, ↑/↓ sections)")
+
+    def partner_synapses_ngl(self, rid=None, at=None):
+        rid = rid or self.sel_partner
+        if not rid:
+            return
+        items = self._partner_items(rid)
+        if not items:
+            return
+        t = self.R.partners.loc[self.R.partners.root_id == rid, "best_type"]
+        t = t.iloc[0] if len(t) else "partner"
+        segs = {self.R.target: STORE.get("target"), rid: self.colors.get(t, "#ff4fd8")}
+        layers = [dict(name=f"synapses {rid}", color="#ffff00",
+                       points=np.array([i["site"] for i in items], float),
+                       descriptions=[f"{k + 1}/{len(items)} {i['label']}" for k, i in enumerate(items)])]
+        ngl_open(self, segs, layers, at if at is not None else items[0]["site"], layer_name="target + partner", zoom=1.0)
 
     # ------------------------------------------------------------------ distances
     def start_pick(self):
@@ -641,22 +719,26 @@ class PartnersTab(QtWidgets.QWidget):
             return
         tuv = getattr(R, "target_uvw", None)
         if tuv is None or not len(tuv):
-            tuv = R.frame.to_uvw(self.ctx.meshes.sample(R.target, s.samples_per_um2_cell)) if self.ctx.meshes.has(R.target) else np.empty((0, 3))
+            tuv = R.frame.to_uvw(self.ctx.meshes.sample(R.target, s.samples_per_um2_cell)) if (self.ctx.meshes.has(R.target) or self.ctx.meshes.has_points(R.target, s.samples_per_um2_cell)) else np.empty((0, 3))
             R.target_uvw = tuv
         origin, origin_src = self._soma_origin_uv()
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
-            summary, details, contacts = spatial.analyse(R, tuv[:, :2], s.voxel_nm, types=types)
+            arb = spatial.dendrite_points(tuv, R.frame, s)       # no axon: it makes no synapses and has no 'field'
+            if len(arb) < len(tuv):
+                self.log(f"spatial pattern: target arbor in the IPL only ({len(tuv) - len(arb):,} of {len(tuv):,} "
+                         "surface points left out: axon and soma)")
+            summary, details, contacts = spatial.analyse(R, arb[:, :2], s.voxel_nm, types=types)
             radial = None
             if origin is not None and len(summary):
-                radial = spatial.radial_orientation(contacts, origin[:2], tuv[:, :2], types)
+                radial = spatial.radial_orientation(contacts, origin[:2], arb[:, :2], types)
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
         if not len(summary):
             QtWidgets.QMessageBox.information(self, "Spatial pattern", "No partner types to test.")
             return
         order = [t for t in self.type_order if t in details]
-        PlotDialog(spatial_maps_figure(summary, details, tuv[:, :2], self.colors, order,
+        PlotDialog(spatial_maps_figure(summary, details, arb[:, :2], self.colors, order,
                                        origin=None if origin is None else origin[:2]), "Partners in the retinal plane", self).show()
         if any("L" in d for d in details.values()):
             PlotDialog(spatial_l_figure(details, self.colors, order), "Clustering scale of contacts (L function)", self).show()
@@ -690,6 +772,8 @@ class PartnersTab(QtWidgets.QWidget):
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
         tuv = getattr(R, "target_uvw", None)
+        if tuv is not None and len(tuv):
+            tuv = spatial.dendrite_points(tuv, R.frame, s)
         PlotDialog(two_type_figure(o, self.colors, None if tuv is None else tuv[:, :2]), f"{a} vs {b}: mixed or segregated?", self).show()
         if "same_nn" not in o:
             self.log(f"{a} vs {b}: {o['verdict']}")

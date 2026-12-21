@@ -186,8 +186,15 @@ def describe(entry):
     t = entry.get("trained_on") or {}
     bits = [f"{entry.get('cell_type') or 'any cell'}, {kinds}"]
     if t.get("synapses"):
-        bits.append(f"trained on {t['synapses']} synapses" + (f" of {len(t.get('cells') or [])} cells" if t.get("cells") else ""))
-    syn = (entry.get("metrics") or {}).get("synapse") or {}
+        n = len(t.get("cells") or [])
+        bits.append(f"trained on {t['synapses']} synapses" + (f" of {n} cell{'s' if n != 1 else ''}" if n else ""))
+    m = entry.get("metrics") or {}
+    syn = m.get("synapse") or {}
+    if not syn:                                   # a network for inputs only (or outputs only): its one kind's test
+        one = [m[k] for k in ("input", "output") if isinstance(m.get(k), dict)]
+        syn = one[0] if len(one) == 1 else {}
+        if syn and syn.get("recall_at_t") is None and syn.get("recall_at_0_5") is not None:
+            syn = dict(syn, recall_at_t=syn["recall_at_0_5"], false_pos_at_t=syn.get("false_pos_at_0_5", 0))
     if syn.get("recall_at_t") is not None:
         bits.append(f"on unseen synapses finds {syn['recall_at_t']:.0%}, false alarms {syn.get('false_pos_at_t', 0):.1%}"
                     + (f" (AUC {syn['auc']:.2f})" if syn.get("auc") else ""))

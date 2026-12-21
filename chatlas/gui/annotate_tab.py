@@ -121,10 +121,14 @@ class AnnotateTab(QtWidgets.QWidget):
         self.btn_all_reviewed.setEnabled(False)
         self.btn_all_reviewed.setToolTip("For cells whose proposals you went through before ChATlas tracked this: counts the "
                                          "whole cell as checked by reviewing proposals,\nfor the kind(s) of the 'checking for' setting.")
+        self.btn_all_checked = QtWidgets.QPushButton("I annotated every synapse: count the whole cell as checked…")
+        self.btn_all_checked.setEnabled(False)
+        self.btn_all_checked.setToolTip("When every synapse of the 'checking for' kind on this cell has a line: all membrane "
+                                        "without a line becomes 'no synapse here' for training.")
         self.lbl_cover = QtWidgets.QLabel(""); self.lbl_cover.setWordWrap(True)
         self.lbl_counts = QtWidgets.QLabel("")
         for w in (self.bar_in, self.bar_out, legend, hrow("checked around the view:", self.sp_radius, self.sp_depth), hrow(self.btn_next, self.btn_reset),
-                  self.btn_all_reviewed, self.lbl_cover, self.lbl_counts):
+                  self.btn_all_reviewed, self.btn_all_checked, self.lbl_cover, self.lbl_counts):
             v3.addWidget(w)
         L.addWidget(g3)
 
@@ -162,6 +166,7 @@ class AnnotateTab(QtWidgets.QWidget):
         self.btn_next.clicked.connect(self.next_unchecked)
         self.btn_reset.clicked.connect(self.reset_progress)
         self.btn_all_reviewed.clicked.connect(self.mark_all_reviewed)
+        self.btn_all_checked.clicked.connect(self.mark_all_checked)
         self.btn_save_as.clicked.connect(self.save_as)
         self.btn_partners.clicked.connect(self.to_partners)
         self.sp_radius.valueChanged.connect(self._params_changed)
@@ -179,6 +184,16 @@ class AnnotateTab(QtWidgets.QWidget):
             QtWidgets.QMessageBox.information(self, "Target cell", "Paste the root ID of the cell to annotate.")
             return
         rid = int(m.group(0))
+        # the cell loaded so far: save it from its own Neuroglancer view, then let go of that view, so its lines
+        # can never end up in the next cell's session
+        if self.sess is not None and self._ngl_live():
+            try:
+                self._autosave()
+            except Exception:
+                pass
+        self._ngl_target = None
+        if self.ngl is not None:
+            self.lbl_link.setText("Neuroglancer shows the previous cell: press <b>Open Neuroglancer</b> for this one")
         s, cave, meshes = self.ctx.settings, self.ctx.cave, self.ctx.meshes
         faces = max(int(getattr(s, "faces_target", 80000) or 80000), 40000)
 
@@ -248,7 +263,16 @@ class AnnotateTab(QtWidgets.QWidget):
                 self.sp_radius.setValue(self.sess.radius_um); self.sp_depth.setValue(self.sess.depth_sections)
                 i = self.cb_mode.findData(self.sess.mode)
                 self.cb_mode.blockSignals(True); self.cb_mode.setCurrentIndex(max(i, 0)); self.cb_mode.blockSignals(False)
-                self.log("session restored" + ("" if ok else " (the mesh changed since, so progress starts again)"))
+                same = int(sess.get("n_vertices", -1)) == len(self.sess.verts)
+                carried = getattr(self.sess, "carried_over", [])
+                if same:
+                    self.log("session restored" + ("" if ok else " (no progress saved)"))
+                elif ok:
+                    self.log("session restored; the cell's mesh was rebuilt since, progress carried over by position: "
+                             + ", ".join(carried))
+                else:
+                    self.log("session restored (lines and rejections); the cell's mesh was rebuilt since and the "
+                             "progress could not be carried over" + (": " + ", ".join(carried) if carried else ""))
             self._restore = st
             self.sess.classify([(i, a, b) for i, a, b in lines_from_state(st)])
         self.lbl_cell.setText(f"<b>{info['root_id']}</b> · {info['cls']} {info['type'] or ''}"
@@ -261,7 +285,8 @@ class AnnotateTab(QtWidgets.QWidget):
         v.reset_view()
         self._refresh_synapses()
         self._update_progress()
-        for b in (self.btn_ngl, self.btn_next, self.btn_reset, self.btn_all_reviewed, self.btn_save_as, self.btn_partners):
+        for b in (self.btn_ngl, self.btn_next, self.btn_reset, self.btn_all_reviewed, self.btn_all_checked, self.btn_save_as,
+                  self.btn_partners):
             b.setEnabled(True)
         self.learn.reset()
         self.log(f"annotation target {info['root_id']} loaded ({len(vv):,} vertices); next: Open Neuroglancer")
@@ -314,6 +339,7 @@ class AnnotateTab(QtWidgets.QWidget):
                 start = pos
         self.ngl.setup(img, seg, self.sess.target, start, vox_nm=s.voxel_nm, annotations=anns,
                        cell_color=STORE.get("target"))
+        self._ngl_target = int(self.sess.target)
         self.ngl.open_browser()
         self._last_pos = None
         self._last_lines_key = None
@@ -324,10 +350,25 @@ class AnnotateTab(QtWidgets.QWidget):
         self.learn._refresh()
         self.log(f"Neuroglancer opened at {self.ngl.url}. If the cell does not appear, log in when Neuroglancer asks.")
 
+    CAND_SKIP_UM = 3.0
+
+    def _outside_current_candidate(self, path):
+        L = self.learn
+        cands = getattr(L, "cands", None)
+        if not cands or getattr(L, "mode", None) == "check":
+            return path
+        c = cands[min(max(int(getattr(L, "idx", 0)), 0), len(cands) - 1)]
+        cur = np.asarray(c.get("pos_um"), float) if c.get("pos_um") is not None else None
+        if cur is None:
+            return path
+        P = self.sess.vox_to_um(np.asarray(path, float))
+        far = np.hypot(P[:, 0] - cur[0], P[:, 1] - cur[1]) > self.CAND_SKIP_UM
+        return [p for p, k in zip(path, far) if k]
+
     def _poll(self):
-        if self.sess is not None and self.ngl is None:
+        if self.sess is not None and not self._ngl_live():
             self.learn.on_poll()                       # reviewing inside ChATlas: accepted lines still arrive
-        if self.ngl is None or self.sess is None:
+        if not self._ngl_live():                       # Neuroglancer still shows another cell: never read its lines
             return
         try:
             pos, lines, st = self.ngl.read()
@@ -340,9 +381,9 @@ class AnnotateTab(QtWidgets.QWidget):
         if path and (self._last_pos is None or np.any(np.abs(path[-1] - self._last_pos) > 1e-3) or len(path) > 1):
             self._last_pos = path[-1]
             # while reviewing proposed synapses the view jumps from candidate to candidate: looking at one candidate
-            # is not checking the area around it, so those views do not count as checked
-            reviewing = bool(getattr(self.learn, "cands", None))
-            if not reviewing and self.sess.update_path(path):
+            # is not checking the area around it, so views right at the candidate being shown do not count
+            counted = self._outside_current_candidate(path)
+            if counted and self.sess.update_path(counted):
                 self._recolor_due = True
                 changed = True
             self.viewer.mark(self.sess.vox_to_um(path[-1]), color="#ffffff", key="__here__")
@@ -440,7 +481,7 @@ class AnnotateTab(QtWidgets.QWidget):
             QtWidgets.QMessageBox.information(self, "Progress", f"The whole cell has been checked for {what}.")
             return
         self.viewer.mark(p, color="#ffcc00", key="__next__")
-        if self.ngl is not None:
+        if self._ngl_live():
             self.ngl.go_to(self.sess.um_to_vox(p))
         else:
             self.log(f"next unchecked part at {np.round(self.sess.um_to_vox(p)).astype(int).tolist()} (voxels)")
@@ -461,6 +502,28 @@ class AnnotateTab(QtWidgets.QWidget):
             self.sess.reviewed[k][:] = True
         self.refresh_progress()
         self.log(f"whole cell counted as checked for {what} by reviewing proposals")
+
+    def mark_all_checked(self):
+        if self.sess is None:
+            return
+        from ..core.annotate import MODE_KINDS
+        kinds = MODE_KINDS.get(self.sess.mode, ("input",))
+        what = " and ".join(k + "s" for k in kinds)
+        n = sum(1 for x in self.sess.synapses if x.get("direction") in kinds)
+        if QtWidgets.QMessageBox.question(
+                self, "Count the whole cell as checked",
+                f"Count the whole cell as checked for {what}?\n\nThis cell has {n} {what} annotated. Do this only if every "
+                f"{' and every '.join(kinds)} synapse on the cell has a line: for training, all membrane without a line then "
+                f"counts as 'no synapse here', so a missed synapse would teach the network the wrong thing.\n\n"
+                "Reset progress undoes it.") != QtWidgets.QMessageBox.Yes:
+            return
+        for k in kinds:
+            self.sess.checked[k][:] = True
+        self.viewer.update_rgb("target", self._colors())
+        self._update_progress()
+        self._dirty = True
+        self._autosave()
+        self.log(f"whole cell counted as checked for {what}")
 
     def reset_progress(self):
         if self.sess is None:
@@ -508,7 +571,7 @@ class AnnotateTab(QtWidgets.QWidget):
         if self.sess is None:
             return
         self.viewer.mark(pos, color="#ffffff", key="__pick__")
-        if self.ngl is None:
+        if not self._ngl_live():
             self.log("click the cell after opening Neuroglancer to jump there")
             return
         self.ngl.go_to(self.sess.um_to_vox(pos))
@@ -521,14 +584,14 @@ class AnnotateTab(QtWidgets.QWidget):
         if x is None:
             return
         self.viewer.mark(x["site_um"], color="#ffffff", key="__pick__")
-        if self.ngl is not None:
+        if self._ngl_live():
             self.ngl.go_to(self.sess.um_to_vox(x["site_um"]))
 
     # ------------------------------------------------------------------ saving
     def add_line(self, aid, a_vox, b_vox):
         """Add a synapse line (presynaptic end first): into Neuroglancer if it is open (read back by the poll),
         otherwise straight into the session's state, which is saved and given to Neuroglancer when it opens."""
-        if self.ngl is not None:
+        if self._ngl_live():
             self.ngl.add_line(aid, a_vox, b_vox)
             return
         if self._restore is None:
@@ -547,7 +610,7 @@ class AnnotateTab(QtWidgets.QWidget):
 
     def replace_line(self, aid, a_vox, b_vox):
         """Move both ends of a line already drawn (in Neuroglancer, or in the saved state when it is closed)."""
-        if self.ngl is not None:
+        if self._ngl_live():
             if not self.ngl.replace_line(aid, a_vox, b_vox):
                 self.ngl.add_line(aid, a_vox, b_vox)
             return
@@ -590,7 +653,7 @@ class AnnotateTab(QtWidgets.QWidget):
 
     def remove_line(self, aid):
         """Delete a synapse line; returns (pointA, pointB, description) for undo, or None."""
-        if self.ngl is not None:
+        if self._ngl_live():
             return self.ngl.remove_line(aid)
         syn = self._syn_layer_json()
         if syn is None:
@@ -604,7 +667,7 @@ class AnnotateTab(QtWidgets.QWidget):
         return None
 
     def set_line_note(self, aid, text):
-        if self.ngl is not None:
+        if self._ngl_live():
             return self.ngl.set_line_note(aid, text)
         syn = self._syn_layer_json()
         for x in (syn or {}).get("annotations", []):
@@ -618,8 +681,13 @@ class AnnotateTab(QtWidgets.QWidget):
                 return True
         return False
 
+    def _ngl_live(self):
+        """Neuroglancer is open and shows the cell loaded now (not a cell loaded before it)."""
+        return (self.ngl is not None and self.sess is not None
+                and getattr(self, "_ngl_target", None) == int(self.sess.target))
+
     def _state_for_save(self, st=None):
-        if self.ngl is not None:
+        if self._ngl_live():
             return (st or self.ngl.viewer.state).to_json()
         if self._restore is not None:
             return self._restore

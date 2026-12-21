@@ -54,7 +54,7 @@ class ReviewDialog(QtWidgets.QDialog):
                           "<b>click the partner cell</b> to move the partner end there · <b>Ctrl/⌘-click or right-click</b> to move "
                           "the synapse end on the target · P: next cell touching the target here · &lt; &gt; (or ↑/↓, the wheel): "
                           "sections · green: the target's outline · magenta: the partner cell · yellow: your line "
-                          "(dot = presynaptic end) · checked lines are marked '✓ checked' and skipped next time</small>")
+                          "(dot = presynaptic end) · checked lines are remembered in the session and skipped next time</small>")
         help_.setWordWrap(True)
         self.img.installEventFilter(self)
         self.img.setCursor(QtCore.Qt.CrossCursor)
@@ -96,19 +96,28 @@ class ReviewDialog(QtWidgets.QDialog):
         em_band, mask = store.region(lo, hi)                # target mask (and the saved EM as a fallback)
         if em is None:
             em = em_band
-        opts, cells = [], None
+        opts, cells, outline = [], None, None
         if src is not None and hasattr(src, "cells"):        # the likely partner cells, so the line shown is the one kept
             try:
                 from ..core.synlearn import partner_options
                 vox = np.asarray(S.vox_nm, float)
                 half = np.ceil(0.65 * 1000 / vox).astype(int)
                 clo, chi = centre - half, centre + half + 1
-                roots = src.cells(clo, chi)
+                # the cells in the whole crop: the partner's outline, and the target's own outline from the
+                # segmentation (the outline cut from the mesh can join separate pieces with straight lines)
+                # one read covering both the view and the partner box (the box reaches more sections than the view)
+                ulo, uhi = np.minimum(lo, clo), np.maximum(hi, chi)
+                big = src.cells(ulo, uhi)
+                cut = lambda a, b: big[a[0] - ulo[0]:b[0] - ulo[0], a[1] - ulo[1]:b[1] - ulo[1], a[2] - ulo[2]:b[2] - ulo[2]]
+                roots, full = cut(clo, chi), cut(lo, hi)
                 opts = partner_options(S, src, c["pos_um"], c["kind"], roots=roots, lo=clo)
-                cells = (roots.transpose(2, 1, 0), clo - lo)       # (z, y, x) and its offset in the crop
-            except Exception:
-                opts, cells = [], None
-        return em.transpose(2, 1, 0), mask.transpose(2, 1, 0), lo, (opts, cells)     # (z, y, x)
+                cells = (full.transpose(2, 1, 0), np.zeros(3, int))  # (z, y, x) and its offset in the crop
+                t = full == np.uint64(int(S.target))
+                outline = t.transpose(2, 1, 0) if t.any() else None
+            except Exception as e:
+                opts, cells, outline = [], None, None
+                self._cells_error = f"{type(e).__name__}: {str(e)[:120]}"
+        return em.transpose(2, 1, 0), mask.transpose(2, 1, 0), lo, (opts, cells), outline     # (z, y, x)
 
     def _request(self, c):
         k = self._key(c)
@@ -174,7 +183,10 @@ class ReviewDialog(QtWidgets.QDialog):
         if isinstance(data, Exception):
             self.lbl_z.setText(f"could not load the EM here: {data}")
             return
-        em, mask, lo, (opts, cells) = data
+        em, mask, lo, (opts, cells) = data[:4]
+        outline = data[4] if len(data) > 4 else None
+        if outline is not None:
+            mask = outline                               # the target as the segmentation has it
         if opts and "options" not in c and not c.get("manual"):
             c["options"], c["opt_i"] = opts, 0
         if c.get("options") and not c.get("manual"):
@@ -206,8 +218,19 @@ class ReviewDialog(QtWidgets.QDialog):
             if 0 <= rz < R.shape[0]:
                 pid = None
                 j = pe - off
-                if np.all(j >= 0) and np.all(j[[2, 1, 0]] < R.shape):
-                    pid = R[j[2], j[1], j[0]]
+                tgt = np.uint64(int(P.tab.sess.target))
+                # the cell at the line's partner end: the most common cell (not the target, not unlabelled) in a
+                # small neighbourhood, so an end placed on a membrane or a gap in the segmentation still finds it
+                for r in (0, 1, 2, 4):
+                    zs = slice(max(j[2], 0), min(j[2] + 1, R.shape[0]))
+                    ys = slice(max(j[1] - r, 0), min(j[1] + r + 1, R.shape[1]))
+                    xs = slice(max(j[0] - r, 0), min(j[0] + r + 1, R.shape[2]))
+                    v = R[zs, ys, xs].ravel()
+                    v = v[(v > 0) & (v != tgt)]
+                    if len(v):
+                        u, n = np.unique(v, return_counts=True)
+                        pid = u[np.argmax(n)]
+                        break
                 if pid:
                     pm = R[rz] == pid
                     pedge = pm & ~(np.roll(pm, 1, 0) & np.roll(pm, -1, 0) & np.roll(pm, 1, 1) & np.roll(pm, -1, 1))
@@ -234,6 +257,11 @@ class ReviewDialog(QtWidgets.QDialog):
                            + self._partner_text(c))
 
     def _partner_text(self, c):
+        if getattr(self, "_cells_error", None) and not c.get("options"):
+            return f" · partner cells could not be read here ({self._cells_error})"
+        return self._partner_text_ok(c)
+
+    def _partner_text_ok(self, c):
         site = " · synapse end: your click" if c.get("site_vox") is not None else ""
         if c.get("manual"):
             return " · partner end: your click (Y keeps it)" + site
@@ -348,9 +376,9 @@ class ReviewDialog(QtWidgets.QDialog):
         if not P.cands:
             return
         tab = P.tab
-        if tab.ngl is None:
+        if not tab._ngl_live():
             tab.open_ngl()
-        if tab.ngl is not None:
+        if tab._ngl_live():
             S = tab.sess
             c = P.cands[P.idx]
             p = S.um_to_vox(c["pos_um"]).copy()

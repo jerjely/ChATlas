@@ -322,7 +322,7 @@ def hrow(*widgets):
             l.addWidget(x)
     return w
 
-def ngl_open(owner, segments, point_layers=None, position=None, layer_name="cells"):
+def ngl_open(owner, segments, point_layers=None, position=None, layer_name="cells", zoom=None):
     """Build a Neuroglancer state for these cells (root_id -> colour) and open it in the browser."""
     from ..core.ngl import build_state, image_source, open_state, segmentation_source
     if not segments:
@@ -332,6 +332,8 @@ def ngl_open(owner, segments, point_layers=None, position=None, layer_name="cell
     try:
         state = build_state(segmentation_source(ctx.cave), image_source(ctx.cave), segments, ctx.settings.voxel_nm,
                             point_layers=point_layers, position=position, layer_name=layer_name)
+        if zoom is not None:
+            state["crossSectionScale"] = float(zoom)       # zoomed in on the EM at `position`
         url = open_state(ctx.cave, state, log=owner.log)
         QtWidgets.QApplication.clipboard().setText(url)
         owner.log(f"opened {len(segments)} cells in Neuroglancer (link copied): {url[:120]}{'…' if len(url) > 120 else ''}")

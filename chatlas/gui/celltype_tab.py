@@ -322,7 +322,7 @@ class CellTypeTab(QtWidgets.QWidget):
             for k, rid in enumerate(cells.root_id):
                 if cancelled():
                     break
-                if self.ctx.meshes.has(rid):
+                if self.ctx.meshes.has(rid) or self.ctx.meshes.has_points(rid, s.samples_per_um2_cell):
                     rows.append({"root_id": rid, **features(frame.to_uvw(self.ctx.meshes.sample(rid, s.samples_per_um2_cell)), frame, s)})
                 progress(k + 1, len(cells), "measuring stratification")
             f = pd.DataFrame(rows)

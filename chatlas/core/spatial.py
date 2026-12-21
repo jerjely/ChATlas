@@ -23,6 +23,32 @@ import pandas as pd
 from scipy.spatial import cKDTree
 
 
+def dendrite_points(target_uvw, frame, s=None, min_keep=200, reach_um=10.0):
+    """The target's arbor without its axon (and soma).
+
+    A ganglion cell's axon makes no synapses; counting it would stretch the 'field' along the axon and add every
+    mosaic cell under it as 'not contacted'. The core of the arbor is every point inside the IPL proper
+    (`arbor_range`) where the ChAT surfaces are fitted; points outside the fitted area are kept only within
+    `reach_um` (in the retinal plane) of that core. Outside the fit the depth is extrapolated and unreliable,
+    and the axon runs far out there (it would pass a depth test by chance). Falls back to the depth alone, then
+    to all points, if too little remains."""
+    P = np.asarray(target_uvw, float)
+    if frame is None or len(P) == 0:
+        return P
+    try:
+        d, cov = frame.depth(P)
+    except Exception:
+        return P
+    lo, hi = getattr(s, "arbor_range", (-0.95, 1.95)) if s is not None else (-0.95, 1.95)
+    inside = np.isfinite(d) & (d >= lo) & (d <= hi)
+    core = inside & np.asarray(cov, bool)
+    if core.sum() >= min_keep:
+        dist, _ = cKDTree(P[core, :2]).query(P[:, :2], distance_upper_bound=reach_um)
+        keep = core | (~np.asarray(cov, bool) & np.isfinite(dist))
+        return P[keep]
+    return P[inside] if inside.sum() >= min_keep else P
+
+
 def _mean_nn(uv):
     if len(uv) < 2:
         return np.nan

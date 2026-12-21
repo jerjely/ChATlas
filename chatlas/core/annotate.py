@@ -93,6 +93,7 @@ class AnnotationSession:
         self.legacy_directions = {}       # directions saved by ChATlas <= 1.8.3 (set by mode, lines partner -> target)
         self.mode = "inputs"              # which progress moving advances: inputs / outputs / both
         self.rejected = []                # proposed synapses the user rejected: [(position µm, kind)]
+        self.checked_lines = set()        # ids of lines confirmed in 'Check my lines one by one' 
         self.synapses = []                # list of dicts, see classify()
         self.last_pos_um = None
         self.started = time.time()
@@ -266,6 +267,9 @@ class AnnotationSession:
                 "covered_input": self.fraction_covered("input"), "covered_output": self.fraction_covered("output"),
                 "directions": self.directions, "legacy_directions": self.legacy_directions,
                 "rejected": [[float(x) for x in p] + [k] for p, k in self.rejected],
+                "checked_lines": sorted(self.checked_lines),
+                "checked_reliable": True,
+                "vertices_q": self._pack_vertices(),   # so progress can be carried over if the mesh is rebuilt     # since 1.14.4 'checked' is only what was looked at (or marked by hand)
                 "fraction_input": self.fraction_checked("input"), "fraction_output": self.fraction_checked("output"),
                 "saved": time.strftime("%Y-%m-%d %H:%M:%S")}
 
@@ -278,12 +282,13 @@ class AnnotationSession:
         else:
             self.legacy_directions = {str(k): v for k, v in d.get("legacy_directions", {}).items() if v in KINDS}
         self.rejected[:] = [(np.asarray(r[:3], float), r[3]) for r in d.get("rejected", []) if len(r) == 4]
+        self.checked_lines = set(map(str, d.get("checked_lines", [])))
         mode = d.get("mode", self.mode)
         self.mode = mode if mode in MODE_KINDS else "inputs"
         self.radius_um = float(d.get("radius_um", self.radius_um))
         self.depth_sections = int(d.get("depth_sections", self.depth_sections))
         if int(d.get("n_vertices", -1)) != len(self.verts):
-            return False
+            return self._carry_over(d)
 
         unpack = lambda t: np.unpackbits(np.frombuffer(base64.b64decode(t), np.uint8))[:len(self.verts)].astype(bool)
         ok = False
@@ -299,6 +304,56 @@ class AnnotationSession:
             for k in MODE_KINDS[self.mode]:
                 self.checked[k] = m.copy()
             ok = True
+        return ok
+
+    # ------------------------------------------------------------------ progress across mesh rebuilds
+    _Q = 0.05                                     # µm per step of the stored vertex positions
+
+    def _pack_vertices(self):
+        import zlib
+        V = np.asarray(self.verts, float)
+        lo = V.min(0)
+        q = np.clip(np.round((V - lo) / self._Q), 0, 65535).astype("<u2")
+        return dict(lo=[float(x) for x in lo], step=self._Q,
+                    data=base64.b64encode(zlib.compress(q.tobytes(), 6)).decode("ascii"))
+
+    def _carry_over(self, d, reach_um=0.6):
+        """The mesh was rebuilt (a few vertices differ): carry the checked / reviewed parts over by position.
+        Sessions saved before positions were stored: a part marked on (nearly) the whole cell is carried over
+        as the whole cell; anything else starts again. Returns True if something was carried over."""
+        import zlib
+        n_old = int(d.get("n_vertices", 0))
+        unpack = lambda t: np.unpackbits(np.frombuffer(base64.b64decode(t), np.uint8))[:n_old].astype(bool)
+        old_pos = None
+        vq = d.get("vertices_q")
+        if vq:
+            try:
+                q = np.frombuffer(zlib.decompress(base64.b64decode(vq["data"])), "<u2").reshape(-1, 3)
+                old_pos = q.astype(float) * float(vq["step"]) + np.asarray(vq["lo"], float)
+            except Exception:
+                old_pos = None
+        if old_pos is not None and len(old_pos) == n_old:
+            dist, idx = cKDTree(old_pos).query(np.asarray(self.verts, float))
+            near = dist <= reach_um
+        ok = False
+        self.carried_over = []
+        for name, store in (("checked", self.checked), ("reviewed", self.reviewed)):
+            for k in KINDS:
+                t = d.get(f"{name}_{k}")
+                if not t:
+                    continue
+                m = unpack(t)
+                if not m.any():
+                    continue
+                if old_pos is not None and len(old_pos) == n_old:
+                    store[k] = near & m[idx]
+                elif m.mean() >= 0.995:                   # the whole cell: true on any mesh
+                    store[k][:] = True
+                else:
+                    self.carried_over.append(f"{name} {k}s lost ({m.mean():.0%} of the old mesh)")
+                    continue
+                ok = True
+                self.carried_over.append(f"{name} {k}s {store[k].mean():.0%}")
         return ok
 
     def save(self, path, ng_state):

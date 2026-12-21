@@ -70,6 +70,20 @@ def visible_segments(st):
             for x in l.get("segments", []) if not str(x).startswith("!")]
 
 
+
+def checked_reliable(sjs, sess=None):
+    """Whether a saved session's 'checked' parts can be trusted as 'no synapse' ground: saved by 1.14.4 or later
+    (where only what was looked at counts), or the whole cell was marked checked by hand."""
+    if sjs.get("checked_reliable"):
+        return True
+    if str(sjs.get("saved", "")) >= "2026-12-20 12:30":          # 1.14.4 and later, before the flag existed
+        return True
+    if sess is not None:
+        kinds = [k for k in sess.checked if sess.checked[k].size]
+        if kinds and max(float(sess.checked[k].mean()) for k in kinds) >= 0.98:
+            return True
+    return False
+
 class ReferenceDialog(QtWidgets.QDialog):
     def __init__(self, segs, n_lines, parent=None):
         super().__init__(parent)
@@ -103,7 +117,8 @@ def annotated_sessions(folder):
     except OSError:
         return out
     for f in names:
-        if not f.endswith(".json"):
+        # only the live session of each cell (target_<id>.json), not copies kept beside it
+        if not (f.startswith("target_") and f.endswith(".json") and f[len("target_"):-len(".json")].isdigit()):
             continue
         p = os.path.join(folder, f)
         try:
@@ -285,7 +300,7 @@ class LearnPanel(QtWidgets.QWidget):
         self.btn_check_lines = QtWidgets.QPushButton("Check my lines one by one…")
         self.btn_check_lines.setToolTip("Steps through the lines you drew, in the same view as the synapse review: "
                                         "Y correct, N wrong (removes it), click to move an end. Checked lines are marked "
-                                        "'✓ checked' and skipped next time.")
+                                        "remembered in the session and skipped next time.")
         self.btn_check_lines.clicked.connect(self.check_lines)
         self.btn_back = QtWidgets.QPushButton("◀ K")
         self.btn_acc = QtWidgets.QPushButton("Accept (Y)")
@@ -369,7 +384,7 @@ class LearnPanel(QtWidgets.QWidget):
         self.btn_check_partners.setEnabled(has and not busy and self.learner is not None)
         self.btn_here.setEnabled(bool(self.cands) and self.store is not None and getattr(self, "mode", None) != "check")
         self.btn_check_lines.setEnabled(has and not busy and bool(getattr(self.tab.sess, "synapses", None)))
-        rev = bool(self.cands) and self.tab.ngl is not None
+        rev = bool(self.cands) and self.tab._ngl_live()
         for b in (self.btn_acc, self.btn_rej, self.btn_skip, self.btn_back):
             b.setEnabled(rev)
 
@@ -387,7 +402,7 @@ class LearnPanel(QtWidgets.QWidget):
             self.store = None                       # rebuilt with the new band when next needed
             if self.learner is not None:
                 self.learner.target.store = None
-            if self.tab.ngl is not None:
+            if self.tab._ngl_live():
                 self.tab.ngl.remove_cell_em()
             self.lbl_em.setText("band changed: click 'Show cell-only EM' again")
 
@@ -444,7 +459,7 @@ class LearnPanel(QtWidgets.QWidget):
                                 f"({self.store.B.tolist()} voxels each)<br><small>{self.store.cache_dir}</small>")
 
     def show_cell_em(self):
-        if self.tab.ngl is None:
+        if not self.tab._ngl_live():
             QtWidgets.QMessageBox.information(self, "Cell-only EM", "Open Neuroglancer first (step 2).")
             return
 
@@ -454,7 +469,7 @@ class LearnPanel(QtWidgets.QWidget):
         self._with_store(go)
 
     def _local_em_toggled(self, on):
-        if self.tab.ngl is None:
+        if not self.tab._ngl_live():
             return
         if on:
             def go():
@@ -601,10 +616,16 @@ class LearnPanel(QtWidgets.QWidget):
             rs = AnnotationSession(cur, vv, ff, vox_nm=vox, surface_pts=surf, face_centers=frame[0], face_normals=frame[1])
             if sjs and not all_checked:
                 rs.apply_session_json(sjs)
-                # the checked areas of older sessions were also marked while jumping between proposed synapses,
-                # so they are not reliable "no synapse" ground: use only the lines and the rejections
-                for k in rs.checked:
-                    rs.checked[k][:] = False
+                if not checked_reliable(sjs, rs):
+                    # sessions saved before 1.14.4 also marked parts as checked while jumping between proposed
+                    # synapses, so they are not reliable "no synapse" ground: use only the lines and the rejections
+                    for k in rs.checked:
+                        rs.checked[k][:] = False
+                    log(f"reference {cur}: checked parts saved by an older version are not used (only lines and "
+                        "rejections); open the cell once and save, or tick 'every synapse annotated'")
+                else:
+                    log(f"reference {cur}: checked parts used as 'no synapse' ground "
+                        + ", ".join(f"{k}s {rs.checked[k].mean():.0%}" for k in rs.checked if rs.checked[k].any()))
             rs.classify([(i, np.asarray(a, float), np.asarray(b, float)) for i, a, b in lines])
             _ensure_imagecodecs(log, progress)
             progress(0, 0, "reference cell: connecting to the EM")
@@ -683,6 +704,31 @@ class LearnPanel(QtWidgets.QWidget):
         def go():
             learner = self._ensure_learner()
             epochs = self.sp_epochs.value()
+            try:                                       # enough counterexamples? (cheap: no EM needed)
+                _, _, _, P, _ = learner.target.examples()
+                n_pos, n_neg = int(P.sum()), int((~P).sum())
+                ns = getattr(learner.target, "neg_stats", {}) or {}
+            except Exception:
+                n_pos, n_neg, ns = 0, 1, {}
+            r_pos = r_neg = 0                          # the reference cells count too: the training uses all of them
+            for ref in getattr(learner, "references", []):
+                try:
+                    _, _, _, Pr, _ = ref.examples()
+                    r_pos += int(Pr.sum()); r_neg += int((~Pr).sum())
+                except Exception:
+                    pass
+            if n_pos and n_neg + r_neg < 2 * (n_pos + r_pos):
+                why = ("Most of the checked membrane lies right next to your lines" if ns.get("checked") and
+                       ns.get("near_lines", 0) > 0.6 * ns["checked"] else "Little of the cell is marked as checked")
+                if QtWidgets.QMessageBox.question(
+                        self, "Train",
+                        f"This cell has {n_pos} synapses but only {n_neg} 'no synapse' examples "
+                        f"({ns.get('membrane', '?')} from checked membrane, {ns.get('rejected', '?')} from rejected "
+                        f"candidates). With fewer than two per synapse the network learns to call nearly everything a "
+                        f"synapse.\n\n{why}. To add counterexamples: scroll through finished parts with 'checking for' "
+                        f"set, so they count as checked, or run Find synapses and reject (N) the wrong candidates."
+                        f"\n\nTrain anyway?") != QtWidgets.QMessageBox.Yes:
+                    return
             finetune = self.ck_finetune.isChecked() and learner.net is not None
             learner.own_name = None
             if not finetune and os.path.exists(self._model_path()):
@@ -694,14 +740,22 @@ class LearnPanel(QtWidgets.QWidget):
                 except Exception:
                     pass
 
+            path = self._model_path()                  # fixed now: another cell may be loaded while it trains
+            cell = str(getattr(getattr(getattr(self, "tab", None), "sess", None), "target", "?"))
+
             def job(log, progress, cancelled):
                 m = learner.train(epochs=epochs, log=log, progress=progress, cancelled=cancelled, finetune=finetune)
                 os.makedirs(MODEL_DIR, exist_ok=True)
-                learner.save(self._model_path())
+                learner.save(path)
                 return m
 
             def done(m):
                 self._job = None
+                if self.learner is not learner:          # another cell was loaded meanwhile: leave its panel alone
+                    self.tab.log(f"network '{learner.name}' (cell {cell}) saved; another cell is loaded now — "
+                                 "load it from Networks… when you need it")
+                    self._refresh()
+                    return
                 self.ck_finetune.setChecked(False)
                 self._model_text()
                 self.sp_thr.setValue(learner.suggested_threshold())
@@ -811,8 +865,8 @@ class LearnPanel(QtWidgets.QWidget):
         S = self.tab.sess
         if S is None or not S.synapses:
             return
-        notes = self.tab.line_notes()
-        todo = [x for x in S.synapses if self.CHECKED not in notes.get(x["id"], "")]
+        done_ids = getattr(S, "checked_lines", set())
+        todo = [x for x in S.synapses if str(x["id"]) not in done_ids]
         if not todo:
             if QtWidgets.QMessageBox.question(
                     self, "Check my lines", f"All {len(S.synapses)} lines are checked already. Go through them all again?") \
@@ -871,12 +925,18 @@ class LearnPanel(QtWidgets.QWidget):
             if moved:
                 self.tab.replace_line(c["aid"], a, b)
                 self._n_moved += 1
-            self.tab.set_line_note(c["aid"], self.CHECKED)
+            S = self.tab.sess
+            if not hasattr(S, "checked_lines"):
+                S.checked_lines = set()
+            S.checked_lines.add(str(c["aid"]))
+            self.tab._dirty = True
+            self.tab._autosave()
             self._n_checked += 1
             del self.cands[self.idx]
             self._last_partner = f"line {c['aid']}: correct" + (" (ends moved and saved)" if moved else "")
         elif action == "reject":
             r = self.tab.remove_line(c["aid"])
+            getattr(self.tab.sess, "checked_lines", set()).discard(str(c["aid"]))
             if r is not None:
                 self._removed.append((c, r))
                 del self.cands[self.idx]
@@ -904,7 +964,7 @@ class LearnPanel(QtWidgets.QWidget):
         v.remove_group("cand")
         if not self.cands:
             self.lbl_cand.setText("")
-            if self.tab.ngl is not None:
+            if self.tab._ngl_live():
                 try:
                     self.tab.ngl.set_candidates([])
                 except Exception:
@@ -925,7 +985,7 @@ class LearnPanel(QtWidgets.QWidget):
         hold = getattr(self, "_hold", False)
         if not hold:
             v.mark(c["pos_um"], color=CAND_COLOR, key="__cand__")
-        if self.tab.ngl is not None:
+        if self.tab._ngl_live():
             S = self.tab.sess
             self.tab.ngl.set_candidates([(S.um_to_vox(x["pos_um"]), x["kind"]) for x in self.cands],
                                         current=None if hold else self.idx, around=self.idx)
@@ -953,7 +1013,7 @@ class LearnPanel(QtWidgets.QWidget):
         if action == "partner":
             self._next_partner()
             return
-        if not self.cands or (self.tab.ngl is None and not from_dialog):
+        if not self.cands or (not self.tab._ngl_live() and not from_dialog):
             return
         self.idx = int(np.clip(self.idx, 0, len(self.cands) - 1))     # the list may have shrunk (accept/reject)
         c = self.cands[self.idx]
@@ -1044,7 +1104,7 @@ class LearnPanel(QtWidgets.QWidget):
 
     def on_poll(self):
         """Called by the tab's timer: review keys pressed in Neuroglancer; lines placed in the background."""
-        if self.tab.ngl is None:
+        if not self.tab._ngl_live():
             self._drain_lines()                      # reviewing inside ChATlas: lines still arrive
             return
         self._drain_lines()

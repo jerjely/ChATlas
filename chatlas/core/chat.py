@@ -301,7 +301,8 @@ def fit_frame_from_sacs(labels, query_xy_vox, meshes, s, log=None, progress=None
         if log:
             log("ChAT surfaces: same starbursts as before, fit loaded from the cache. " + frame.summary())
         return frame
-    avail = meshes.ensure(list(on.root_id) + list(off.root_id), progress=progress, log=log, cancelled=cancelled)
+    avail = meshes.ensure_points(list(on.root_id) + list(off.root_id), s.samples_per_um2_sac, s.max_samples_sac,
+                                 progress=progress, log=log, cancelled=cancelled)
     on_pts, off_pts = [], []
     n_all = len(avail)
     for k, r in enumerate(list(on.root_id) + list(off.root_id)):

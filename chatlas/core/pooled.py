@@ -38,6 +38,9 @@ def slim_result(R, s, source=None, coverage=None):
             soma_uv = R.frame.to_uvw((np.array([r.x, r.y, r.z], float) * vox_nm / 1000)[None, :])[0][:2]
     tuv = getattr(R, "target_uvw", None)
     arbor = np.empty((0, 2))
+    if tuv is not None and len(tuv) and getattr(R, "frame", None) is not None:
+        from .spatial import dendrite_points
+        tuv = dendrite_points(tuv, R.frame, s)   # field and edge from the arbor, not the axon
     if tuv is not None and len(tuv):
         rng = np.random.default_rng(0)
         arbor = tuv[rng.choice(len(tuv), min(len(tuv), 20000), replace=False), :2]
